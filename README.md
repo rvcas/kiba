@@ -30,17 +30,17 @@ kiba/
 │   └── bench/       # 1M-row .kseg, on-disk shard & KQL/KPLN benchmark harness
 ├── cmd/             # Go service entrypoints (`kiba-gateway` HTTP/OTLP edge + Prometheus `/metrics`)
 ├── internal/
-│   ├── shard/       # Zero-alloc Jump Consistent Hash router
+│   ├── shard/       # Deterministic 64-vbucket RF=N placement ring (Jump Consistent Hash)
 │   ├── wire/        # KIBA v1 binary TCP client, KV encoder & sparse LogSketch merger
 │   ├── otlp/        # Zero-dependency OpenTelemetry OTLP/HTTP Protobuf & JSON (`/v1/logs`, `/v1/traces`, `/v1/metrics`)
 │   ├── metrics/     # Zero-dependency atomic counters & Prometheus text exposition (`GET /metrics`)
-│   └── cluster/     # Distributed JumpHash ingest & lossless scatter-gather coordinator
+│   └── cluster/     # Distributed RF=N ingest, failover quorum reads & online vbucket rebalancing
 ├── pkg/
 │   └── kplan/       # Zero-dependency Go SDK builder for canonical KPLN v1 binary plans
 ├── deploy/
 │   ├── docker/      # Multi-stage Dockerfiles (engine, gateway, operator) & 3-shard docker-compose.yaml
-│   ├── helm/kiba/   # Production Helm chart (standalone StatefulSet+Gateway or Operator mode)
-│   └── operator/    # Zero-dependency Go Kubernetes Operator (`KibaCluster` v1alpha1 CRD)
+│   ├── helm/kiba/   # Production Helm chart (StatefulSet+Gateway, Operator, ServiceMonitor & Grafana dashboard)
+│   └── operator/    # Zero-dependency Go Kubernetes Operator (`KibaCluster` v1alpha1 + autonomous rebalancing)
 ├── docs/
 │   └── ARCHITECTURE.md
 ├── go.mod           # Go module (stdlib-only services & SDK layer)
@@ -70,9 +70,11 @@ just bench
 just bench-shard
 just bench-kql
 
-# Self-host on Kubernetes (Helm standalone or Operator mode)
-helm install kiba deploy/helm/kiba
-# Or with the KibaCluster Operator:
+# Self-host on Kubernetes (Helm standalone or Operator mode + optional Prometheus/Grafana)
+helm install kiba deploy/helm/kiba \
+  --set monitoring.serviceMonitor.enabled=true \
+  --set monitoring.grafanaDashboard.enabled=true
+# Or with the KibaCluster Operator (auto-rebalances shards on scale transitions):
 helm install kiba-operator deploy/helm/kiba --set operator.enabled=true
 kubectl apply -f deploy/operator/samples/kibacluster.yaml
 

@@ -66,3 +66,15 @@ operator:
       memory: 64Mi
     limits:
       memory: 128Mi
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    additionalLabels: {}
+  grafanaDashboard:
+    enabled: false
+    label: grafana_dashboard
+    labelValue: "1"
+    annotations: {}

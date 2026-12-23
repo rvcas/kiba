@@ -174,27 +174,51 @@ func (c *Client) ApplyResourceWithPatch(ctx context.Context, collectionPath, nam
 	return nil
 }
 
-// GetReadyReplicas reads .status.readyReplicas from a StatefulSet or Deployment.
-func (c *Client) GetReadyReplicas(ctx context.Context, itemPath string) (int32, error) {
+// WorkloadStatus captures rollout convergence fields from a StatefulSet or Deployment.
+type WorkloadStatus struct {
+	Generation         int64
+	ObservedGeneration int64
+	ReadyReplicas      int32
+	UpdatedReplicas    int32
+}
+
+// GetWorkloadStatus reads generation and replica status from a StatefulSet or Deployment.
+func (c *Client) GetWorkloadStatus(ctx context.Context, itemPath string) (WorkloadStatus, error) {
 	code, body, err := c.do(ctx, http.MethodGet, itemPath, "", nil)
 	if err != nil {
-		return 0, err
+		return WorkloadStatus{}, err
 	}
 	if code == http.StatusNotFound {
-		return 0, nil
+		return WorkloadStatus{}, nil
 	}
 	if code < 200 || code >= 300 {
-		return 0, fmt.Errorf("get %s HTTP %d: %s", itemPath, code, string(body))
+		return WorkloadStatus{}, fmt.Errorf("get %s HTTP %d: %s", itemPath, code, string(body))
 	}
 	var payload struct {
+		Metadata struct {
+			Generation int64 `json:"generation"`
+		} `json:"metadata"`
 		Status struct {
-			ReadyReplicas int32 `json:"readyReplicas"`
+			ObservedGeneration int64 `json:"observedGeneration"`
+			ReadyReplicas      int32 `json:"readyReplicas"`
+			UpdatedReplicas    int32 `json:"updatedReplicas"`
 		} `json:"status"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return 0, err
+		return WorkloadStatus{}, err
 	}
-	return payload.Status.ReadyReplicas, nil
+	return WorkloadStatus{
+		Generation:         payload.Metadata.Generation,
+		ObservedGeneration: payload.Status.ObservedGeneration,
+		ReadyReplicas:      payload.Status.ReadyReplicas,
+		UpdatedReplicas:    payload.Status.UpdatedReplicas,
+	}, nil
+}
+
+// GetReadyReplicas reads .status.readyReplicas from a StatefulSet or Deployment.
+func (c *Client) GetReadyReplicas(ctx context.Context, itemPath string) (int32, error) {
+	st, err := c.GetWorkloadStatus(ctx, itemPath)
+	return st.ReadyReplicas, err
 }
 
 // PatchKibaClusterStatus updates the /status subresource of a KibaCluster.

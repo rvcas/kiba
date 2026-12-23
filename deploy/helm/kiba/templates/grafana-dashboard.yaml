@@ -1,0 +1,120 @@
+{{- if .Values.monitoring.grafanaDashboard.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kiba.fullname" . }}-grafana-dashboard
+  labels:
+    {{- include "kiba.labels" . | nindent 4 }}
+    app.kubernetes.io/component: monitoring
+    {{ .Values.monitoring.grafanaDashboard.label }}: {{ .Values.monitoring.grafanaDashboard.labelValue | quote }}
+  {{- with .Values.monitoring.grafanaDashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  kiba-overview.json: |
+    {
+      "uid": "kiba-olap-overview",
+      "title": "Kiba Observability OLAP Overview",
+      "tags": ["kiba", "olap", "observability"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "10s",
+      "panels": [
+        {
+          "id": 1,
+          "type": "timeseries",
+          "title": "Ingest Throughput (events/sec by protocol)",
+          "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+          "targets": [
+            {
+              "expr": "sum by (protocol) (rate(kiba_gateway_ingest_events_total[1m]))",
+              "legendFormat": "{{`{{protocol}}`}}"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "type": "timeseries",
+          "title": "Query Rate & Errors (queries/sec)",
+          "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+          "targets": [
+            {
+              "expr": "sum by (type) (rate(kiba_gateway_queries_total[1m]))",
+              "legendFormat": "queries ({{`{{type}}`}})"
+            },
+            {
+              "expr": "sum by (type) (rate(kiba_gateway_query_errors_total[1m]))",
+              "legendFormat": "errors ({{`{{type}}`}})"
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "type": "timeseries",
+          "title": "Average Query Latency (ms)",
+          "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+          "targets": [
+            {
+              "expr": "1000 * (rate(kiba_gateway_query_duration_seconds_sum[1m]) / clamp_min(rate(kiba_gateway_query_duration_seconds_count[1m]), 1e-9))",
+              "legendFormat": "avg latency ms"
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "type": "gauge",
+          "title": "Granule Pruning Efficiency (%)",
+          "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+          "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100}},
+          "targets": [
+            {
+              "expr": "100 * (rate(kiba_gateway_query_granules_pruned_total[5m]) / clamp_min(rate(kiba_gateway_query_granules_pruned_total[5m]) + rate(kiba_gateway_query_granules_scanned_total[5m]), 1e-9))",
+              "legendFormat": "pruned %"
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "type": "stat",
+          "title": "Healthy Shards",
+          "gridPos": {"x": 0, "y": 16, "w": 6, "h": 6},
+          "targets": [
+            {
+              "expr": "sum(kiba_shard_up)",
+              "legendFormat": "shards up"
+            }
+          ]
+        },
+        {
+          "id": 6,
+          "type": "timeseries",
+          "title": "Stored Rows per Shard (.kseg + Memtable)",
+          "gridPos": {"x": 6, "y": 16, "w": 9, "h": 6},
+          "targets": [
+            {
+              "expr": "kiba_shard_rows + kiba_shard_memtable_rows",
+              "legendFormat": "{{`{{shard}}`}}"
+            }
+          ]
+        },
+        {
+          "id": 7,
+          "type": "timeseries",
+          "title": "Disk Usage & LSM Segments per Shard",
+          "gridPos": {"x": 15, "y": 16, "w": 9, "h": 6},
+          "targets": [
+            {
+              "expr": "kiba_shard_disk_bytes",
+              "legendFormat": "bytes ({{`{{shard}}`}})"
+            },
+            {
+              "expr": "kiba_shard_segments",
+              "legendFormat": "{{`{{level}}`}} segs ({{`{{shard}}`}})"
+            }
+          ]
+        }
+      ]
+    }
+{{- end }}

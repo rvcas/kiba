@@ -64,14 +64,18 @@ kind create cluster --name "$CLUSTER_NAME" --wait 120s
 echo "--> Loading images into kind cluster..."
 kind load docker-image "$ENGINE_IMG" "$GATEWAY_IMG" "$OPERATOR_IMG" --name "$CLUSTER_NAME"
 
-echo "--> Installing Helm chart in Operator mode..."
+echo "--> Installing Helm chart in Operator mode (+ Grafana dashboard ConfigMap)..."
 helm upgrade --install kiba-op deploy/helm/kiba \
   --namespace "$NAMESPACE" --create-namespace \
   --set operator.enabled=true \
   --set operator.image.tag="$TAG" \
   --set operator.image.pullPolicy=Never \
   --set operator.resyncInterval=3s \
+  --set monitoring.grafanaDashboard.enabled=true \
   --wait --timeout 120s
+
+echo "--> Verifying Grafana dashboard ConfigMap JSON is valid..."
+kubectl -n "$NAMESPACE" get configmap kiba-op-grafana-dashboard -o jsonpath='{.data.kiba-overview\.json}' | jq -e '.title == "Kiba Observability OLAP Overview" and (.panels | length) >= 7' >/dev/null
 
 echo "--> Applying 2-shard HA (RF=2) KibaCluster CR..."
 cat <<EOF | kubectl -n "$NAMESPACE" apply -f -
@@ -256,7 +260,7 @@ if [ "$shard_up_count" -ne 2 ]; then
   exit 1
 fi
 
-echo "--> Scaling KibaCluster/e2e shards: 2 -> 3..."
+echo "--> Scaling KibaCluster/e2e shards: 2 -> 3 (testing autonomous operator rebalancing)..."
 kubectl -n "$NAMESPACE" patch kibacluster e2e --type=merge -p '{"spec":{"shards":3}}'
 for i in $(seq 1 30); do
   sts_rep=$(kubectl -n "$NAMESPACE" get statefulset e2e-shard -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
@@ -268,22 +272,36 @@ for i in $(seq 1 30); do
 done
 kubectl -n "$NAMESPACE" rollout status statefulset/e2e-shard --timeout=120s
 kubectl -n "$NAMESPACE" rollout status deployment/e2e-gateway --timeout=120s
-wait_cluster_ready 3 1
+
+echo "--> Waiting for kiba-operator to autonomously rebalance 2 -> 3 shards (NO manual rebalance call)..."
+rebalanced="false"
+for i in $(seq 1 40); do
+  phase=$(kubectl -n "$NAMESPACE" get kibacluster e2e -o jsonpath='{.status.phase}' 2>/dev/null || true)
+  reb_shards=$(kubectl -n "$NAMESPACE" get kibacluster e2e -o jsonpath='{.status.rebalancedShards}' 2>/dev/null || true)
+  reb_time=$(kubectl -n "$NAMESPACE" get kibacluster e2e -o jsonpath='{.status.lastRebalanceTime}' 2>/dev/null || true)
+  reb_summary=$(kubectl -n "$NAMESPACE" get kibacluster e2e -o jsonpath='{.status.lastRebalanceSummary}' 2>/dev/null || true)
+  if [ "$phase" = "Ready" ] && [ "$reb_shards" = "3" ] && [ -n "$reb_time" ] && [ -n "$reb_summary" ]; then
+    echo "    Autonomous rebalance completed at ${reb_time}: ${reb_summary}"
+    rebalanced="true"
+    break
+  fi
+  sleep 2
+done
+if [ "$rebalanced" != "true" ]; then
+  echo "ERROR: kiba-operator did not autonomously rebalance KibaCluster/e2e to 3 shards in time" >&2
+  exit 1
+fi
+kubectl -n "$NAMESPACE" get kibacluster e2e
 
 start_port_forward
 
-echo "--> Verifying 3-shard RF=2 health and triggering online virtual-bucket rebalance..."
+echo "--> Verifying 3-shard RF=2 health and exact query count (zero double-counting) after autonomous rebalance..."
 health3=$(curl -fsS "http://127.0.0.1:${LOCAL_PORT}/healthz")
 echo "$health3" | jq -e '.status == "ok" and .replication_factor == 2 and (.shards | length) == 3 and ([.shards[].healthy] | all)' >/dev/null
 
-reb=$(curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/admin/rebalance")
-echo "    Rebalance response: $reb"
-echo "$reb" | jq -e '.status == "rebalanced" and .shards_online == 3' >/dev/null
-
-echo "--> Verifying exact RF=2 query count (zero double-counting) after scale-out + rebalance..."
 qres3=$(curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/query" \
   -H "Content-Type: application/json" \
   -d '{"dsl": "@all | service == \"checkout\" && sev >= error", "now_ns": 1735000100000000000}')
 echo "$qres3" | jq -e '.matched_rows == 2 and .shards_queried == 3' >/dev/null
 
-echo "=== Kiba kind E2E PASSED (Operator + Helm + OTLP + KQL + Prometheus + RF=2 + 2->3 Rebalance) ==="
+echo "=== Kiba kind E2E PASSED (Operator + Helm + Grafana + OTLP + KQL + Prometheus + RF=2 + Autonomous 2->3 Rebalance) ==="

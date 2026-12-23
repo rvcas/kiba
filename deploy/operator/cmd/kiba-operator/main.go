@@ -68,9 +68,10 @@ func main() {
 				log.Printf("reconcile %s/%s failed: %v", cl.Metadata.Namespace, cl.Metadata.Name, err)
 				continue
 			}
-			log.Printf("reconciled %s/%s -> phase=%s shards=%d/%d gateways=%d/%d",
+			log.Printf("reconciled %s/%s -> phase=%s shards=%d/%d gateways=%d/%d rebalanced=%d msg=%q",
 				cl.Metadata.Namespace, cl.Metadata.Name, st.Phase,
-				st.ReadyShards, st.DesiredShards, st.ReadyGateways, st.DesiredGateways)
+				st.ReadyShards, st.DesiredShards, st.ReadyGateways, st.DesiredGateways,
+				st.RebalancedShards, st.Message)
 		}
 	}
 

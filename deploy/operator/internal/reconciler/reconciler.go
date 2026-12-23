@@ -2,8 +2,12 @@ package reconciler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/rvcas/kiba/deploy/operator/internal/api"
 	"github.com/rvcas/kiba/deploy/operator/internal/k8s"
@@ -12,6 +16,45 @@ import (
 const (
 	shardPort = 9100
 )
+
+// RebalanceReport mirrors kiba-gateway's POST /v1/admin/rebalance JSON response.
+type RebalanceReport struct {
+	Status         string `json:"status"`
+	ShardsOnline   int    `json:"shards_online"`
+	VBucketsCopied int    `json:"vbuckets_copied"`
+	RowsCopied     uint64 `json:"rows_copied"`
+	RowsPruned     uint64 `json:"rows_pruned"`
+}
+
+// TriggerRebalance calls a cluster's Gateway Service to migrate virtual buckets after scale transitions.
+// Exposed as a package variable so unit tests can inject a stub without live DNS.
+var TriggerRebalance = defaultTriggerRebalance
+
+func defaultTriggerRebalance(ctx context.Context, gatewayBaseURL string) (RebalanceReport, error) {
+	url := strings.TrimRight(gatewayBaseURL, "/") + "/v1/admin/rebalance"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		return RebalanceReport{}, err
+	}
+	hc := &http.Client{Timeout: 30 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return RebalanceReport{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return RebalanceReport{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return RebalanceReport{}, fmt.Errorf("rebalance HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var rep RebalanceReport
+	if err := json.Unmarshal(body, &rep); err != nil {
+		return RebalanceReport{}, fmt.Errorf("decode rebalance response: %w", err)
+	}
+	return rep, nil
+}
 
 // ShardEndpoints returns the deterministic headless Kubernetes DNS endpoints for every shard pod.
 func ShardEndpoints(clusterName, namespace string, shards int32) []string {
@@ -309,34 +352,68 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 		return api.KibaClusterStatus{}, fmt.Errorf("reconcile gateway service: %w", err)
 	}
 
-	// 5. Inspect live readiness and patch KibaCluster.status.
-	readyShards, err := client.GetReadyReplicas(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets/%s", ns, stsName))
+	// 5. Inspect live workload convergence, run autonomous rebalancing on shard scale transitions, and patch status.
+	stsStatus, err := client.GetWorkloadStatus(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets/%s", ns, stsName))
 	if err != nil {
 		return api.KibaClusterStatus{}, fmt.Errorf("read shard statefulset readiness: %w", err)
 	}
-	readyGateways, err := client.GetReadyReplicas(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", ns, gwName))
+	gwStatus, err := client.GetWorkloadStatus(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", ns, gwName))
 	if err != nil {
 		return api.KibaClusterStatus{}, fmt.Errorf("read gateway deployment readiness: %w", err)
 	}
 
+	readyShards := stsStatus.ReadyReplicas
+	readyGateways := gwStatus.ReadyReplicas
+	gwConverged := readyGateways >= c.Spec.Gateway.Replicas &&
+		(gwStatus.Generation == 0 || (gwStatus.ObservedGeneration >= gwStatus.Generation && gwStatus.UpdatedReplicas >= c.Spec.Gateway.Replicas))
+
 	phase := "Pending"
 	msg := fmt.Sprintf("waiting for %d/%d shards and %d/%d gateways", readyShards, c.Spec.Shards, readyGateways, c.Spec.Gateway.Replicas)
-	if readyShards >= c.Spec.Shards && readyGateways >= c.Spec.Gateway.Replicas {
+	if readyShards >= c.Spec.Shards && gwConverged {
 		phase = "Ready"
 		msg = fmt.Sprintf("all %d shards and %d gateways ready", readyShards, readyGateways)
 	} else if readyShards > 0 && readyShards < c.Spec.Shards {
 		phase = "Degraded"
 	}
 
+	rebalancedShards := raw.Status.RebalancedShards
+	lastRebalanceTime := raw.Status.LastRebalanceTime
+	lastRebalanceSummary := raw.Status.LastRebalanceSummary
+
+	if phase == "Ready" {
+		if rebalancedShards == 0 {
+			// Initial cluster convergence: mark current shard count as baseline without migrating.
+			rebalancedShards = c.Spec.Shards
+		} else if rebalancedShards != c.Spec.Shards && c.AutoRebalanceEnabled() && c.Spec.Shards >= 2 {
+			gwURL := fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", gwName, ns, c.Spec.Gateway.Port)
+			rep, rerr := TriggerRebalance(ctx, gwURL)
+			if rerr != nil {
+				phase = "Rebalancing"
+				msg = fmt.Sprintf("autonomous rebalance pending (%d -> %d shards): %v", rebalancedShards, c.Spec.Shards, rerr)
+			} else if rep.ShardsOnline != int(c.Spec.Shards) {
+				phase = "Rebalancing"
+				msg = fmt.Sprintf("waiting for gateway rollout to observe %d shards (saw %d)", c.Spec.Shards, rep.ShardsOnline)
+			} else {
+				rebalancedShards = c.Spec.Shards
+				lastRebalanceTime = time.Now().UTC().Format(time.RFC3339)
+				lastRebalanceSummary = fmt.Sprintf("vbuckets=%d rows_copied=%d rows_pruned=%d", rep.VBucketsCopied, rep.RowsCopied, rep.RowsPruned)
+				msg = fmt.Sprintf("all %d shards and %d gateways ready (rebalanced: %s)", readyShards, readyGateways, lastRebalanceSummary)
+			}
+		}
+	}
+
 	status := api.KibaClusterStatus{
-		Phase:              phase,
-		ObservedGeneration: c.Metadata.Generation,
-		DesiredShards:      c.Spec.Shards,
-		ReadyShards:        readyShards,
-		DesiredGateways:    c.Spec.Gateway.Replicas,
-		ReadyGateways:      readyGateways,
-		ShardEndpoints:     endpoints,
-		Message:            msg,
+		Phase:                phase,
+		ObservedGeneration:   c.Metadata.Generation,
+		DesiredShards:        c.Spec.Shards,
+		ReadyShards:          readyShards,
+		DesiredGateways:      c.Spec.Gateway.Replicas,
+		ReadyGateways:        readyGateways,
+		RebalancedShards:     rebalancedShards,
+		LastRebalanceTime:    lastRebalanceTime,
+		LastRebalanceSummary: lastRebalanceSummary,
+		ShardEndpoints:       endpoints,
+		Message:              msg,
 	}
 
 	if err := client.PatchKibaClusterStatus(ctx, ns, name, status); err != nil {

@@ -105,14 +105,19 @@ jobs:
       - name: Setup Helm
         uses: azure/setup-helm@v4
 
-      - name: Lint and template Helm chart (Standalone & Operator modes)
+      - name: Lint and template Helm chart (Standalone, Operator & Monitoring modes)
         run: |
           set -euo pipefail
           helm lint deploy/helm/kiba
-          helm template kiba deploy/helm/kiba > /tmp/kiba-standalone.yaml
+          helm template kiba deploy/helm/kiba \
+            --set monitoring.serviceMonitor.enabled=true \
+            --set monitoring.grafanaDashboard.enabled=true > /tmp/kiba-standalone.yaml
           helm template kiba-op deploy/helm/kiba --set operator.enabled=true > /tmp/kiba-operator.yaml
           grep -q "kind: StatefulSet" /tmp/kiba-standalone.yaml
           grep -q "kiba-shard-0.kiba-shards" /tmp/kiba-standalone.yaml
+          grep -q "kind: ServiceMonitor" /tmp/kiba-standalone.yaml
+          grep -q "kiba-grafana-dashboard" /tmp/kiba-standalone.yaml
+          grep -q "kiba_gateway_ingest_events_total" /tmp/kiba-standalone.yaml
           grep -q "kind: ClusterRole" /tmp/kiba-operator.yaml
 
       - name: Verify CRD matches between operator and Helm chart

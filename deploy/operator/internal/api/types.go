@@ -52,19 +52,23 @@ type GatewaySpec struct {
 type KibaClusterSpec struct {
 	Shards            int32       `json:"shards"`
 	ReplicationFactor int32       `json:"replicationFactor,omitempty"`
+	AutoRebalance     *bool       `json:"autoRebalance,omitempty"`
 	Engine            EngineSpec  `json:"engine,omitempty"`
 	Gateway           GatewaySpec `json:"gateway,omitempty"`
 }
 
 type KibaClusterStatus struct {
-	Phase              string   `json:"phase,omitempty"`
-	ObservedGeneration int64    `json:"observedGeneration,omitempty"`
-	DesiredShards      int32    `json:"desiredShards,omitempty"`
-	ReadyShards        int32    `json:"readyShards,omitempty"`
-	DesiredGateways    int32    `json:"desiredGateways,omitempty"`
-	ReadyGateways      int32    `json:"readyGateways,omitempty"`
-	ShardEndpoints     []string `json:"shardEndpoints,omitempty"`
-	Message            string   `json:"message,omitempty"`
+	Phase                string   `json:"phase,omitempty"`
+	ObservedGeneration   int64    `json:"observedGeneration,omitempty"`
+	DesiredShards        int32    `json:"desiredShards,omitempty"`
+	ReadyShards          int32    `json:"readyShards,omitempty"`
+	DesiredGateways      int32    `json:"desiredGateways,omitempty"`
+	ReadyGateways        int32    `json:"readyGateways,omitempty"`
+	RebalancedShards     int32    `json:"rebalancedShards,omitempty"`
+	LastRebalanceTime    string   `json:"lastRebalanceTime,omitempty"`
+	LastRebalanceSummary string   `json:"lastRebalanceSummary,omitempty"`
+	ShardEndpoints       []string `json:"shardEndpoints,omitempty"`
+	Message              string   `json:"message,omitempty"`
 }
 
 type KibaCluster struct {
@@ -73,6 +77,14 @@ type KibaCluster struct {
 	Metadata   ObjectMeta        `json:"metadata"`
 	Spec       KibaClusterSpec   `json:"spec"`
 	Status     KibaClusterStatus `json:"status,omitempty"`
+}
+
+// AutoRebalanceEnabled returns true unless spec.autoRebalance is explicitly set to false.
+func (c *KibaCluster) AutoRebalanceEnabled() bool {
+	if c.Spec.AutoRebalance == nil {
+		return true
+	}
+	return *c.Spec.AutoRebalance
 }
 
 type KibaClusterList struct {

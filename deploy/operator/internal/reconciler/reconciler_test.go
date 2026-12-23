@@ -175,7 +175,30 @@ func TestReconcileClusterCreateReadyAndScale(t *testing.T) {
 		t.Fatalf("unexpected gateway Prometheus annotations: %+v", ann)
 	}
 
-	// 2. Simulate Pods becoming ready -> reconcile must transition KibaCluster to Phase=Ready.
+	// 2. Simulate Pods becoming ready -> reconcile must transition KibaCluster to Phase=Ready
+	// and record RebalancedShards=3 WITHOUT triggering rebalance on initial bootstrap!
+	origTrigger := TriggerRebalance
+	defer func() { TriggerRebalance = origTrigger }()
+
+	var rebCalls int
+	var lastURL string
+	var failNext bool
+	TriggerRebalance = func(_ context.Context, gwURL string) (RebalanceReport, error) {
+		rebCalls++
+		lastURL = gwURL
+		if failNext {
+			failNext = false
+			return RebalanceReport{}, io.ErrUnexpectedEOF
+		}
+		return RebalanceReport{
+			Status:         "rebalanced",
+			ShardsOnline:   5,
+			VBucketsCopied: 25,
+			RowsCopied:     500,
+			RowsPruned:     500,
+		}, nil
+	}
+
 	mock.mu.Lock()
 	mock.ready[stsPath] = 3
 	mock.ready[gwPath] = 2
@@ -185,25 +208,68 @@ func TestReconcileClusterCreateReadyAndScale(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ready ReconcileCluster failed: %v", err)
 	}
-	if st2.Phase != "Ready" || st2.ReadyShards != 3 || st2.ReadyGateways != 2 {
-		t.Fatalf("expected Phase=Ready, got %+v", st2)
+	if st2.Phase != "Ready" || st2.ReadyShards != 3 || st2.ReadyGateways != 2 || st2.RebalancedShards != 3 {
+		t.Fatalf("expected Phase=Ready & RebalancedShards=3, got %+v", st2)
+	}
+	if rebCalls != 0 {
+		t.Fatalf("expected 0 rebalance calls on initial boot, got %d", rebCalls)
 	}
 
-	// 3. Scale shards 3 -> 5 -> must update StatefulSet replicas AND Gateway -shards DNS list!
+	// 3. Scale shards 3 -> 5 (carrying forward prior status) -> Degraded while scaling, no rebalance yet!
 	cluster.Metadata.Generation = 2
 	cluster.Spec.Shards = 5
+	cluster.Status = st2
 	st3, err := ReconcileCluster(ctx, client, cluster)
 	if err != nil {
 		t.Fatalf("scale ReconcileCluster failed: %v", err)
 	}
-	if st3.Phase != "Degraded" || st3.DesiredShards != 5 || len(st3.ShardEndpoints) != 5 {
+	if st3.Phase != "Degraded" || st3.DesiredShards != 5 || len(st3.ShardEndpoints) != 5 || st3.RebalancedShards != 3 {
 		t.Fatalf("expected Degraded while scaling 3->5, got %+v", st3)
+	}
+	if rebCalls != 0 {
+		t.Fatalf("expected 0 rebalance calls while shards still scaling, got %d", rebCalls)
 	}
 
 	gwArgsScaled := extractContainerArgs(t, mock.objects[gwPath])
 	want5 := strings.Join(ShardEndpoints("obs", "kiba-system", 5), ",")
 	if !containsArg(gwArgsScaled, want5) {
 		t.Fatalf("scaled gateway args %v missing 5-shard DNS list %q", gwArgsScaled, want5)
+	}
+
+	// 4. All 5 shards become ready, simulate transient rebalance error -> Phase=Rebalancing & keeps RebalancedShards=3.
+	mock.mu.Lock()
+	mock.ready[stsPath] = 5
+	mock.mu.Unlock()
+	failNext = true
+	cluster.Status = st3
+
+	st4, err := ReconcileCluster(ctx, client, cluster)
+	if err != nil {
+		t.Fatalf("rebalance-retry ReconcileCluster failed: %v", err)
+	}
+	if st4.Phase != "Rebalancing" || st4.RebalancedShards != 3 || rebCalls != 1 {
+		t.Fatalf("expected Phase=Rebalancing retry state, got %+v (calls=%d)", st4, rebCalls)
+	}
+
+	// 5. Next tick succeeds -> autonomous rebalance completes, updates status, and next tick is idempotent!
+	cluster.Status = st4
+	st5, err := ReconcileCluster(ctx, client, cluster)
+	if err != nil {
+		t.Fatalf("autonomous rebalance ReconcileCluster failed: %v", err)
+	}
+	if st5.Phase != "Ready" || st5.RebalancedShards != 5 || st5.LastRebalanceTime == "" ||
+		st5.LastRebalanceSummary != "vbuckets=25 rows_copied=500 rows_pruned=500" {
+		t.Fatalf("expected completed autonomous rebalance status, got %+v", st5)
+	}
+	wantURL := "http://obs-gateway.kiba-system.svc.cluster.local:8080"
+	if lastURL != wantURL {
+		t.Fatalf("expected TriggerRebalance URL %q, got %q", wantURL, lastURL)
+	}
+
+	cluster.Status = st5
+	st6, err := ReconcileCluster(ctx, client, cluster)
+	if err != nil || st6.Phase != "Ready" || rebCalls != 2 {
+		t.Fatalf("expected idempotent reconcile with no extra rebalance call, got st=%+v err=%v calls=%d", st6, err, rebCalls)
 	}
 }
 
