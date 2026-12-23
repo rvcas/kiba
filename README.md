@@ -17,20 +17,20 @@ Kiba is a purpose-built analytical database for high-cardinality, high-throughpu
 
 ```text
 kiba/
-├── engine/          # Core OLAP storage & query engine in Odin (zero external deps)
-│   └── src/
-│       ├── main.odin
-│       ├── engine/  # SoA EventBatch & in-memory write buffers
-│       ├── storage/ # Native Kiba Segment (.kseg) format & zone maps
-│       └── query/   # Vectorized filter & aggregation primitives
-├── services/        # Go services layer (gateway, shard routing, control plane)
-│   ├── cmd/kiba-gateway/
-│   └── internal/shard/
+├── src/             # Core OLAP storage & query engine in Odin (zero external deps)
+│   ├── main.odin
+│   ├── batch/       # SoA Event_Batch & in-memory write buffers
+│   ├── storage/     # Native Kiba Segment (.kseg) format & zone maps
+│   └── query/       # Vectorized filter & aggregation primitives
+├── cmd/             # Go service entrypoints (kiba-gateway)
+├── internal/        # Go services internals (consistent shard routing)
 ├── deploy/
 │   ├── helm/kiba/   # Helm chart for Kubernetes self-hosting
 │   └── operator/    # Kubernetes operator design & CRDs
 ├── docs/
 │   └── ARCHITECTURE.md
+├── go.mod           # Go module (stdlib-only services layer)
+├── ols.json         # Odin Language Server config
 └── Justfile         # Task orchestration (no Makefiles)
 ```
 

@@ -2,7 +2,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 bin_dir := "bin"
-engine_src := "engine/src"
+engine_src := "src"
 engine_bin := bin_dir + "/kiba-engine"
 gateway_bin := bin_dir + "/kiba-gateway"
 
@@ -29,12 +29,12 @@ build-engine-release:
 # Build the Go services gateway (dev)
 build-gateway:
     mkdir -p {{bin_dir}}
-    cd services && go build -o ../{{gateway_bin}} ./cmd/kiba-gateway
+    go build -o {{gateway_bin}} ./cmd/kiba-gateway
 
 # Build the Go services gateway (optimized, stripped)
 build-gateway-release:
     mkdir -p {{bin_dir}}
-    cd services && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../{{gateway_bin}} ./cmd/kiba-gateway
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o {{gateway_bin}} ./cmd/kiba-gateway
 
 # Run all test suites
 test: test-engine test-services
@@ -45,12 +45,12 @@ test-engine:
 
 # Run Go services tests
 test-services:
-    cd services && go test -race -count=1 ./...
+    go test -race -count=1 ./...
 
 # Type-check Odin and vet Go without emitting binaries
 check:
     odin check {{engine_src}} -vet
-    cd services && go vet ./...
+    go vet ./...
 
 # Run the Odin engine binary
 run-engine *args: build-engine

@@ -15,7 +15,7 @@
 *.tmp
 
 # Go
-/services/coverage.out
+/coverage.out
 
 # Editors & OS
 .DS_Store

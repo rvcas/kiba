@@ -1,6 +1,6 @@
 package query
 
-import "../engine"
+import "../batch"
 
 // Selection_Vector stores matching row indices for late-materialization execution.
 Selection_Vector :: struct {
@@ -23,7 +23,7 @@ selection_destroy :: proc(sv: ^Selection_Vector, allocator := context.allocator)
 // filter_time_and_severity scans contiguous typed columns in a single pass,
 // writing matching row indices into out.
 filter_time_and_severity :: proc(
-	b: ^engine.Event_Batch,
+	b: ^batch.Event_Batch,
 	start_ns: i64,
 	end_ns: i64,
 	min_severity: u8,
@@ -58,7 +58,7 @@ filter_time_and_severity :: proc(
 }
 
 // count_by_severity aggregates row counts per u8 severity bucket over a selection vector.
-count_by_severity :: proc(b: ^engine.Event_Batch, sv: ^Selection_Vector) -> [256]u64 {
+count_by_severity :: proc(b: ^batch.Event_Batch, sv: ^Selection_Vector) -> [256]u64 {
 	counts: [256]u64
 	sev := b.severities
 	indices := sv.indices[:sv.count]

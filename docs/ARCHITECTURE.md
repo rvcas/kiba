@@ -12,8 +12,8 @@ Most observability stores inherit compromises from general-purpose formats (Parq
 2. **Data-Oriented Design (DoD)**: Hot paths operate on contiguous, cache-aligned fixed-size vectors (e.g., 4,096 or 8,192 rows per vector) using explicit arenas and pre-allocated buffers. No pointer-chasing trees, no per-row heap allocations, no GC pauses in the storage/query engine.
 3. **Share-nothing, shard-per-core execution**: Each Odin engine node pins independent shard partitions to cores with local write buffers, local WALs, and local immutable segments.
 4. **Clean plane separation**:
-   - **Data plane (`engine/`, Odin, zero third-party deps)**: Ingestion, WAL, dynamic shredding, `.kseg` segment writer/compactor, vectorized query execution.
-   - **Services & control plane (`services/`, Go, minimal deps)**: Stateless ingestion gateway, shard router, distributed scatter-gather query coordinator, cluster metadata, and Kubernetes operator.
+   - **Data plane (`src/`, Odin, zero third-party deps)**: Ingestion, WAL, dynamic shredding, `.kseg` segment writer/compactor, vectorized query execution.
+   - **Services & control plane (`cmd/`, `internal/`, Go, minimal deps)**: Stateless ingestion gateway, shard router, distributed scatter-gather query coordinator, cluster metadata, and Kubernetes operator (`deploy/operator/`).
 
 ---
 
@@ -64,7 +64,7 @@ Instead of Parquet, Kiba uses a custom immutable segment format (`.kseg`) engine
 Kiba partitions data along two dimensions:
 
 1. **Time windows**: Segments are strictly bounded in time (e.g., 15m / 1h / 6h tiers) for O(1) retention drops and tight time-range pruning.
-2. **Consistent hash shards**: Events are routed deterministically via `shard_key` using rendezvous / jump consistent hashing (`services/internal/shard`) across shard replicas.
+2. **Consistent hash shards**: Events are routed deterministically via `shard_key` using rendezvous / jump consistent hashing (`internal/shard`) across shard replicas.
 
 Compaction runs asynchronously per shard:
 - **L0**: Small, fast flushes from in-memory SoA write buffers (seconds-fresh visibility).
@@ -94,12 +94,12 @@ Key execution properties:
 
 ## 6. Go Services Layer & Deployment
 
-### Services Layer (`services/`)
+### Services Layer (`cmd/`, `internal/`)
 
 The Go layer owns distributed coordination and operational ergonomics while keeping the Odin engine laser-focused on storage and execution:
 
 - **`kiba-gateway`**: Stateless ingest & query edge (HTTP/gRPC/OTLP/custom binary wire protocol), consistent shard routing, backpressure, and distributed scatter-gather merge.
-- **`kiba-operator`** (planned under `deploy/operator/`): Native Kubernetes operator managing `KibaCluster` and `KibaShardSet` CRDs—automating StatefulSets, local NVMe PVCs, zero-downtime shard rebalancing, rolling upgrades, and cold object-storage tiering.
+- **`kiba-operator`** (planned under `deploy/operator/` with its own Go module): Native Kubernetes operator managing `KibaCluster` and `KibaShardSet` CRDs—automating StatefulSets, local NVMe PVCs, zero-downtime shard rebalancing, rolling upgrades, and cold object-storage tiering.
 
 ### Deployment Targets
 

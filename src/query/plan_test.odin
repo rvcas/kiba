@@ -1,18 +1,18 @@
 package query
 
 import "core:testing"
-import "../engine"
+import "../batch"
 
 @(test)
 test_filter_and_severity_count :: proc(t: ^testing.T) {
-	b := engine.batch_init(8, 64)
-	defer engine.batch_destroy(&b)
+	b := batch.batch_init(8, 64)
+	defer batch.batch_destroy(&b)
 
-	_ = engine.batch_append(&b, engine.Event_Envelope{timestamp_ns = 100, severity = 9}, nil)
-	_ = engine.batch_append(&b, engine.Event_Envelope{timestamp_ns = 200, severity = 17}, nil)
-	_ = engine.batch_append(&b, engine.Event_Envelope{timestamp_ns = 250, severity = 21}, nil)
-	_ = engine.batch_append(&b, engine.Event_Envelope{timestamp_ns = 300, severity = 21}, nil)
-	_ = engine.batch_append(&b, engine.Event_Envelope{timestamp_ns = 500, severity = 21}, nil)
+	_ = batch.batch_append(&b, batch.Event_Envelope{timestamp_ns = 100, severity = 9}, nil)
+	_ = batch.batch_append(&b, batch.Event_Envelope{timestamp_ns = 200, severity = 17}, nil)
+	_ = batch.batch_append(&b, batch.Event_Envelope{timestamp_ns = 250, severity = 21}, nil)
+	_ = batch.batch_append(&b, batch.Event_Envelope{timestamp_ns = 300, severity = 21}, nil)
+	_ = batch.batch_append(&b, batch.Event_Envelope{timestamp_ns = 500, severity = 21}, nil)
 
 	sv := selection_init(b.capacity)
 	defer selection_destroy(&sv)

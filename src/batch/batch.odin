@@ -1,4 +1,4 @@
-package engine
+package batch
 
 // Event_Kind identifies the high-level observability signal stored in a row.
 Event_Kind :: enum u8 {
