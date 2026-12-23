@@ -5,8 +5,8 @@ import "../batch"
 
 @(test)
 test_bitpack_u64_edge_widths :: proc(t: ^testing.T) {
-	widths := [?]u8{0, 1, 3, 7, 13, 24, 32, 57, 63, 64}
-	n :: 137
+	widths := [?]u8{0, 1, 2, 3, 7, 13, 16, 24, 31, 32, 33, 48, 57, 63, 64}
+	n :: 600 // 2 full 256-value SIMD-BP256 blocks + 88-value scalar tail
 
 	src := make([]u64, n)
 	dst := make([]u64, n)
@@ -35,8 +35,8 @@ test_bitpack_u64_edge_widths :: proc(t: ^testing.T) {
 
 @(test)
 test_bitpack_u32_edge_widths :: proc(t: ^testing.T) {
-	widths := [?]u8{0, 1, 2, 3, 5, 11, 16, 29, 31, 32}
-	n :: 131
+	widths := [?]u8{0, 1, 2, 3, 5, 7, 8, 11, 16, 21, 29, 31, 32}
+	n :: 600 // 2 full 256-value SIMD-BP256 blocks + 88-value scalar tail
 
 	src := make([]u32, n)
 	dst := make([]u32, n)
@@ -61,6 +61,44 @@ test_bitpack_u32_edge_widths :: proc(t: ^testing.T) {
 			testing.expect_value(t, dst[i], src[i])
 		}
 	}
+}
+
+@(test)
+test_flat_str_map_growth_and_lookup :: proc(t: ^testing.T) {
+	m := flat_str_map_init(16)
+	defer flat_str_map_destroy(&m)
+
+	keys := make([]string, 300)
+	buf := make([]u8, 300 * 12)
+	defer {
+		delete(keys)
+		delete(buf)
+	}
+
+	for i := 0; i < 300; i += 1 {
+		off := i * 12
+		buf[off + 0] = 'k'
+		buf[off + 1] = 'e'
+		buf[off + 2] = 'y'
+		buf[off + 3] = '_'
+		buf[off + 4] = u8('0' + (i / 100))
+		buf[off + 5] = u8('0' + ((i / 10) % 10))
+		buf[off + 6] = u8('0' + (i % 10))
+		keys[i] = string(buf[off : off+7])
+
+		v, existed := flat_str_map_get_or_insert(&m, keys[i], u32(i + 1000))
+		testing.expect(t, !existed, "first insert should not report existed")
+		testing.expect_value(t, v, u32(i + 1000))
+	}
+
+	for i := 0; i < 300; i += 1 {
+		v, ok := flat_str_map_get(&m, keys[i])
+		testing.expect(t, ok, "inserted key must be found after growth")
+		testing.expect_value(t, v, u32(i + 1000))
+	}
+
+	_, missing := flat_str_map_get(&m, "not_present")
+	testing.expect(t, !missing, "absent key must not be found")
 }
 
 @(test)

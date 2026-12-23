@@ -24,7 +24,7 @@ build-engine:
 # Build the Odin OLAP engine (optimized)
 build-engine-release:
     mkdir -p {{bin_dir}}
-    odin build {{engine_src}} -out:{{engine_bin}} -o:speed -no-bounds-check
+    odin build {{engine_src}} -out:{{engine_bin}} -o:speed -no-bounds-check -microarch:native
 
 # Build the Go services gateway (dev)
 build-gateway:

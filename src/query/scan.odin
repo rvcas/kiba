@@ -150,8 +150,8 @@ scan_segment :: proc(
 
 	trace_hash: u64 = 0
 	if f.has_trace_id {
-		tid := f.trace_id
-		trace_hash = storage.hash64_bytes(tid[:])
+		words := transmute([2]u64)f.trace_id
+		trace_hash = storage.hash64_mix(words[0] ~ storage.hash64_mix(words[1] + 0x9e3779b97f4a7c15))
 	}
 
 	// Granule-at-a-time pruning & vectorized execution.
@@ -296,18 +296,28 @@ scan_segment :: proc(
 			}
 		}
 
-		// Late-materialized promoted String equality filter (integer dict-ID comparison!).
+		// Late-materialized promoted String equality filter (SIMD-unpacked integer dict-ID comparison!).
 		if str_col_idx >= 0 {
 			dict_ids, dok := storage.segment_decode_str_ids_granule(r, str_col_idx, g, scratch)
 			if !dok {
 				continue
 			}
 			out_n := 0
-			for i := 0; i < sel_n; i += 1 {
-				li := sel[i]
-				if dict_ids[li] == str_target_id && storage.bitset_get(str_presence, r0+int(li)) {
-					sel[out_n] = li
-					out_n += 1
+			if storage.bitset_all_set(str_presence, r0, rc) {
+				for i := 0; i < sel_n; i += 1 {
+					li := sel[i]
+					if dict_ids[li] == str_target_id {
+						sel[out_n] = li
+						out_n += 1
+					}
+				}
+			} else {
+				for i := 0; i < sel_n; i += 1 {
+					li := sel[i]
+					if dict_ids[li] == str_target_id && storage.bitset_get(str_presence, r0+int(li)) {
+						sel[out_n] = li
+						out_n += 1
+					}
 				}
 			}
 			sel_n = out_n
@@ -330,7 +340,7 @@ scan_segment :: proc(
 			}
 		}
 
-		// Late-materialized promoted Int64 > filter.
+		// Late-materialized promoted Int64 > filter (fused SIMD FOR decode + all-present fast path).
 		if i64_col_idx >= 0 {
 			vals, vok := storage.segment_decode_i64_granule(r, i64_col_idx, g, scratch)
 			if !vok {
@@ -338,11 +348,21 @@ scan_segment :: proc(
 			}
 			thresh := f.i64_min_exclusive
 			out_n := 0
-			for i := 0; i < sel_n; i += 1 {
-				li := sel[i]
-				if vals[li] > thresh && storage.bitset_get(i64_presence, r0+int(li)) {
-					sel[out_n] = li
-					out_n += 1
+			if storage.bitset_all_set(i64_presence, r0, rc) {
+				for i := 0; i < sel_n; i += 1 {
+					li := sel[i]
+					if vals[li] > thresh {
+						sel[out_n] = li
+						out_n += 1
+					}
+				}
+			} else {
+				for i := 0; i < sel_n; i += 1 {
+					li := sel[i]
+					if vals[li] > thresh && storage.bitset_get(i64_presence, r0+int(li)) {
+						sel[out_n] = li
+						out_n += 1
+					}
 				}
 			}
 			sel_n = out_n
@@ -372,7 +392,8 @@ scan_segment :: proc(
 }
 
 // aggregate_group_by_str_dict computes count, sum, and max of metric_i64_col grouped by a
-// promoted String column using O(1) direct dictionary-ID array indexing (zero hash probing).
+// promoted String column using O(1) direct dictionary-ID array indexing (zero hash probing)
+// and a bitset-free fast path on dense granules.
 aggregate_group_by_str_dict :: proc(
 	r: ^storage.Segment_Reader,
 	group_col: string,
@@ -412,6 +433,10 @@ aggregate_group_by_str_dict :: proc(
 		agg.maxs[i] = min(i64)
 	}
 
+	counts := agg.counts
+	sums := agg.sums
+	maxs := agg.maxs
+
 	for g := 0; g < len(r.granules); g += 1 {
 		gm := r.granules[g]
 		r0 := int(gm.row_offset)
@@ -423,17 +448,58 @@ aggregate_group_by_str_dict :: proc(
 			continue
 		}
 
-		for i := 0; i < rc; i += 1 {
-			abs_row := r0 + i
-			if !storage.bitset_get(g_pres, abs_row) || !storage.bitset_get(m_pres, abs_row) {
-				continue
+		if storage.bitset_all_set(g_pres, r0, rc) && storage.bitset_all_set(m_pres, r0, rc) {
+			// Bitset-free, 4x-unrolled hot aggregation loop!
+			i := 0
+			limit := rc - 4
+			for i <= limit {
+				d0 := dict_ids[i]
+				v0 := vals[i]
+				counts[d0] += 1
+				sums[d0] += v0
+				if v0 > maxs[d0] { maxs[d0] = v0 }
+
+				d1 := dict_ids[i + 1]
+				v1 := vals[i + 1]
+				counts[d1] += 1
+				sums[d1] += v1
+				if v1 > maxs[d1] { maxs[d1] = v1 }
+
+				d2 := dict_ids[i + 2]
+				v2 := vals[i + 2]
+				counts[d2] += 1
+				sums[d2] += v2
+				if v2 > maxs[d2] { maxs[d2] = v2 }
+
+				d3 := dict_ids[i + 3]
+				v3 := vals[i + 3]
+				counts[d3] += 1
+				sums[d3] += v3
+				if v3 > maxs[d3] { maxs[d3] = v3 }
+
+				i += 4
 			}
-			did := dict_ids[i]
-			v := vals[i]
-			agg.counts[did] += 1
-			agg.sums[did] += v
-			if v > agg.maxs[did] {
-				agg.maxs[did] = v
+			for i < rc {
+				did := dict_ids[i]
+				v := vals[i]
+				counts[did] += 1
+				sums[did] += v
+				if v > maxs[did] { maxs[did] = v }
+				i += 1
+			}
+		} else {
+			for i := 0; i < rc; i += 1 {
+				abs_row := r0 + i
+				if !storage.bitset_get(g_pres, abs_row) || !storage.bitset_get(m_pres, abs_row) {
+					continue
+				}
+				did := dict_ids[i]
+				v := vals[i]
+				counts[did] += 1
+				sums[did] += v
+				if v > maxs[did] {
+					maxs[did] = v
+				}
 			}
 		}
 	}

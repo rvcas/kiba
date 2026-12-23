@@ -1,5 +1,6 @@
 package storage
 
+import "core:math/bits"
 import "core:mem"
 import "core:os"
 import "core:slice"
@@ -60,7 +61,7 @@ Shred_Column :: struct {
 	f64_vals:     []f64,
 	bool_bits:    []u64,
 	str_dict_ids: []u32,
-	dict_map:     map[string]u32,
+	dict_map:     Flat_Str_Map,
 	dict_offsets: [dynamic]u32,
 	dict_bytes:   [dynamic]u8,
 }
@@ -125,7 +126,7 @@ segment_encode_batch :: proc(
 	}
 
 	n := int(b.count)
-	out_bytes = make([dynamic]u8, 64, max(4096, n*32), allocator)
+	out_bytes = make([dynamic]u8, 64, max(4096, n*64), allocator)
 	if n == 0 {
 		hdr := segment_header_make(0, 0, 0, cfg.granule_rows)
 		hdr.directory_offset = 64
@@ -137,23 +138,19 @@ segment_encode_batch :: proc(
 		return out_bytes, stats
 	}
 
-	// 1. Build sorted row permutation (zero-cost O(n) skip if already monotonic by timestamp).
-	order := make([]u32, n, allocator)
-	defer delete(order, allocator)
-
+	// 1. Check monotonic timestamp order; only allocate & sort permutation when out-of-order.
 	already_sorted := true
+	ts_raw := b.timestamps_ns[:n]
 	for i := 1; i < n; i += 1 {
-		if b.timestamps_ns[i] < b.timestamps_ns[i-1] {
+		if ts_raw[i] < ts_raw[i-1] {
 			already_sorted = false
 			break
 		}
 	}
 
-	if already_sorted {
-		for i := 0; i < n; i += 1 {
-			order[i] = u32(i)
-		}
-	} else {
+	order: []u32
+	if !already_sorted {
+		order = make([]u32, n, allocator)
 		entries := make([]Sort_Entry, n, allocator)
 		defer delete(entries, allocator)
 		for i := 0; i < n; i += 1 {
@@ -182,30 +179,37 @@ segment_encode_batch :: proc(
 			order[i] = e.row_idx
 		}
 	}
+	defer if len(order) > 0 {
+		delete(order, allocator)
+	}
 
-	// 2. Pass 1: Schema discovery across payload arena (linear scan, zero per-row allocs).
-	key_index := make(map[string]int, 64, allocator)
-	defer delete(key_index)
+	// 2. Pass 1: Schema discovery across payload arena using cache-resident Flat_Str_Map.
+	key_index := flat_str_map_init(128, allocator)
+	defer flat_str_map_destroy(&key_index)
 
 	key_stats := make([dynamic]Key_Stats, 0, 64, allocator)
 	defer delete(key_stats)
 
-	raw_payload_bytes: u64 = 0
+	payload_offsets := b.payload_offsets[:n]
+	payload_lengths := b.payload_lengths[:n]
+	payload_arena := b.payload_arena[:]
+	raw_payload_bytes := u64(len(payload_arena))
+
 	for i := 0; i < n; i += 1 {
-		raw := batch.batch_payload(b, order[i])
-		raw_payload_bytes += u64(len(raw))
-		if len(raw) == 0 {
+		plen := int(payload_lengths[i])
+		if plen == 0 {
 			continue
 		}
-		it := batch.payload_iter_init(raw)
+		poff := int(payload_offsets[i])
+		it := batch.payload_iter_init(payload_arena[poff : poff+plen])
 		for f in batch.payload_iter_next(&it) {
 			tbit := u8(1) << u8(f.value.type)
-			if idx, ok := key_index[f.key]; ok {
-				key_stats[idx].count += 1
-				key_stats[idx].type_mask |= tbit
+			stat_idx, existed := flat_str_map_get_or_insert(&key_index, f.key, u32(len(key_stats)))
+			if existed {
+				ks := &key_stats[stat_idx]
+				ks.count += 1
+				ks.type_mask |= tbit
 			} else {
-				new_idx := len(key_stats)
-				key_index[f.key] = new_idx
 				append(
 					&key_stats,
 					Key_Stats{key = f.key, count = 1, type_mask = tbit, promoted_idx = -1},
@@ -230,7 +234,6 @@ segment_encode_batch :: proc(
 		if ks.count < promote_min {
 			continue
 		}
-		// Promote keys with a single concrete non-null type (Null allowed alongside a type).
 		concrete_mask := ks.type_mask & ~u8(1 << u8(batch.Attr_Type.Null))
 		if concrete_mask == 0 || (concrete_mask & (concrete_mask - 1)) != 0 {
 			continue
@@ -238,7 +241,6 @@ segment_encode_batch :: proc(
 		append(&candidates, idx)
 	}
 
-	// Deterministic selection: sort candidates by (count desc, key asc).
 	Cand_Sort :: struct {
 		stat_idx: int,
 		count:    u32,
@@ -278,18 +280,23 @@ segment_encode_batch :: proc(
 			delete(c.f64_vals, allocator)
 			delete(c.bool_bits, allocator)
 			delete(c.str_dict_ids, allocator)
-			delete(c.dict_map)
+			flat_str_map_destroy(&c.dict_map)
 			delete(c.dict_offsets)
 			delete(c.dict_bytes)
 		}
 		delete(cols, allocator)
 	}
 
+	// Build a compact promoted-only Flat_Str_Map mapping key -> promoted_col_idx directly!
+	promoted_map := flat_str_map_init(max(32, promoted_count * 2), allocator)
+	defer flat_str_map_destroy(&promoted_map)
+
 	pres_words := bitset_words(n)
 	for i := 0; i < promoted_count; i += 1 {
 		stat_idx := cand_sorted[i].stat_idx
 		key_stats[stat_idx].promoted_idx = i32(i)
 		ks := key_stats[stat_idx]
+		_, _ = flat_str_map_get_or_insert(&promoted_map, ks.key, u32(i))
 
 		concrete_mask := ks.type_mask & ~u8(1 << u8(batch.Attr_Type.Null))
 		atype := batch.Attr_Type.String
@@ -314,7 +321,7 @@ segment_encode_batch :: proc(
 			c.bool_bits = make([]u64, pres_words, allocator)
 		case .String:
 			c.str_dict_ids = make([]u32, n, allocator)
-			c.dict_map = make(map[string]u32, 64, allocator)
+			c.dict_map = flat_str_map_init(128, allocator)
 			c.dict_offsets = make([dynamic]u32, 1, 65, allocator)
 			c.dict_offsets[0] = 0
 			c.dict_bytes = make([dynamic]u8, 0, 1024, allocator)
@@ -323,14 +330,39 @@ segment_encode_batch :: proc(
 		}
 	}
 
-	// 3. Pass 2: Materialize sorted envelope arrays, promoted SoA columns, and sparse tail lane.
-	sorted_ts := make([]i64, n, allocator)
-	sorted_shards := make([]u64, n, allocator)
-	sorted_kinds := make([]u8, n, allocator)
-	sorted_sevs := make([]u8, n, allocator)
-	sorted_traces := make([][16]u8, n, allocator)
-	sorted_spans := make([][8]u8, n, allocator)
-	defer {
+	// 3. Envelope views: zero-copy when already_sorted, otherwise gather in sorted order.
+	sorted_ts: []i64
+	sorted_shards: []u64
+	sorted_kinds: []u8
+	sorted_sevs: []u8
+	sorted_traces: [][16]u8
+	sorted_spans: [][8]u8
+
+	if already_sorted {
+		sorted_ts = b.timestamps_ns[:n]
+		sorted_shards = b.shard_keys[:n]
+		sorted_kinds = slice.reinterpret([]u8, b.kinds[:n])
+		sorted_sevs = b.severities[:n]
+		sorted_traces = b.trace_ids[:n]
+		sorted_spans = b.span_ids[:n]
+	} else {
+		sorted_ts = make([]i64, n, allocator)
+		sorted_shards = make([]u64, n, allocator)
+		sorted_kinds = make([]u8, n, allocator)
+		sorted_sevs = make([]u8, n, allocator)
+		sorted_traces = make([][16]u8, n, allocator)
+		sorted_spans = make([][8]u8, n, allocator)
+		for row := 0; row < n; row += 1 {
+			src_idx := order[row]
+			sorted_ts[row] = b.timestamps_ns[src_idx]
+			sorted_shards[row] = b.shard_keys[src_idx]
+			sorted_kinds[row] = u8(b.kinds[src_idx])
+			sorted_sevs[row] = b.severities[src_idx]
+			sorted_traces[row] = b.trace_ids[src_idx]
+			sorted_spans[row] = b.span_ids[src_idx]
+		}
+	}
+	defer if !already_sorted {
 		delete(sorted_ts, allocator)
 		delete(sorted_shards, allocator)
 		delete(sorted_kinds, allocator)
@@ -339,8 +371,9 @@ segment_encode_batch :: proc(
 		delete(sorted_spans, allocator)
 	}
 
+	// Pass 2: Materialize promoted SoA columns and sparse tail lane.
 	sparse_offsets := make([]u32, n+1, allocator)
-	sparse_data := make([dynamic]u8, 0, max(64, int(raw_payload_bytes)/8), allocator)
+	sparse_data := make([dynamic]u8, 0, max(64, int(raw_payload_bytes)/16), allocator)
 	defer {
 		delete(sparse_offsets, allocator)
 		delete(sparse_data)
@@ -349,33 +382,21 @@ segment_encode_batch :: proc(
 	sparse_pb := batch.payload_builder_init(128, allocator)
 	defer batch.payload_builder_destroy(&sparse_pb)
 
-	any_traces := false
-
 	for row := 0; row < n; row += 1 {
-		src_idx := order[row]
-		sorted_ts[row] = b.timestamps_ns[src_idx]
-		sorted_shards[row] = b.shard_keys[src_idx]
-		sorted_kinds[row] = u8(b.kinds[src_idx])
-		sorted_sevs[row] = b.severities[src_idx]
-		tid := b.trace_ids[src_idx]
-		sorted_traces[row] = tid
-		if !is_zero_trace_id(tid) {
-			any_traces = true
-		}
-		sorted_spans[row] = b.span_ids[src_idx]
-
+		src_idx := u32(row) if already_sorted else order[row]
 		sparse_offsets[row] = u32(len(sparse_data))
-		raw := batch.batch_payload(b, src_idx)
-		if len(raw) == 0 {
+
+		plen := int(payload_lengths[src_idx])
+		if plen == 0 {
 			continue
 		}
+		poff := int(payload_offsets[src_idx])
 
-		batch.payload_builder_reset(&sparse_pb)
-		it := batch.payload_iter_init(raw)
+		has_sparse := false
+		it := batch.payload_iter_init(payload_arena[poff : poff+plen])
 		for f in batch.payload_iter_next(&it) {
-			if stat_idx, ok := key_index[f.key]; ok {
-				pidx := key_stats[stat_idx].promoted_idx
-				if pidx >= 0 && f.value.type != .Null {
+			if f.value.type != .Null {
+				if pidx, ok := flat_str_map_get(&promoted_map, f.key); ok {
 					c := &cols[pidx]
 					bitset_set(c.presence, row)
 					switch c.attr_type {
@@ -388,36 +409,46 @@ segment_encode_batch :: proc(
 							bitset_set(c.bool_bits, row)
 						}
 					case .String:
-						if did, exists := c.dict_map[f.value.str_val]; exists {
-							c.str_dict_ids[row] = did
-						} else {
-							new_id := u32(len(c.dict_offsets) - 1)
+						next_id := u32(len(c.dict_offsets) - 1)
+						did, existed := flat_str_map_get_or_insert(&c.dict_map, f.value.str_val, next_id)
+						if !existed {
 							if len(f.value.str_val) > 0 {
 								append(&c.dict_bytes, ..transmute([]u8)f.value.str_val)
 							}
 							append(&c.dict_offsets, u32(len(c.dict_bytes)))
-							// Key in dict_map points to immutable payload_arena slice (lives across this proc).
-							c.dict_map[f.value.str_val] = new_id
-							c.str_dict_ids[row] = new_id
 						}
+						c.str_dict_ids[row] = did
 					case .Null:
 						unreachable()
 					}
 					continue
 				}
 			}
-			// Non-promoted or explicit null field goes losslessly into the sparse tail lane.
+
+			if !has_sparse {
+				batch.payload_builder_reset(&sparse_pb)
+				has_sparse = true
+			}
 			batch.payload_put_value(&sparse_pb, f.key, f.value)
 		}
 
-		if sparse_pb.field_count > 0 {
+		if has_sparse {
 			rec := batch.payload_builder_bytes(&sparse_pb)
 			append(&sparse_data, ..rec)
 		}
 	}
 	sparse_offsets[n] = u32(len(sparse_data))
 
-	// 4. Encode granule metadata, delta+bitpacked timestamps, and trace_id bloom filters.
+	// Check whether any non-zero trace ID exists in this segment.
+	any_traces := false
+	for r := 0; r < n; r += 1 {
+		if !is_zero_trace_id(sorted_traces[r]) {
+			any_traces = true
+			break
+		}
+	}
+
+	// 4. Encode granule metadata, SIMD delta+bitpacked timestamps, and trace_id bloom filters.
 	gran_rows := int(cfg.granule_rows)
 	gran_count := (n + gran_rows - 1) / gran_rows
 
@@ -456,10 +487,14 @@ segment_encode_batch :: proc(
 			if sv > max_sev {
 				max_sev = sv
 			}
-			if trace_bloom_bpg > 0 && !is_zero_trace_id(sorted_traces[r]) {
-				has_tr = 1
-				tid := sorted_traces[r]
-				bloom_insert(g_bloom, hash64_bytes(tid[:]))
+			if trace_bloom_bpg > 0 {
+				words := transmute([2]u64)sorted_traces[r]
+				if (words[0] | words[1]) != 0 {
+					has_tr = 1
+					// Fast inline 16-byte hash directly from the two 64-bit trace words!
+					th := hash64_mix(words[0] ~ hash64_mix(words[1] + 0x9e3779b97f4a7c15))
+					bloom_insert(g_bloom, th)
+				}
 			}
 		}
 
@@ -494,7 +529,7 @@ segment_encode_batch :: proc(
 	dir.trace_ids_offset = append_slice_aligned(&out_bytes, sorted_traces, 64)
 	dir.span_ids_offset = append_slice_aligned(&out_bytes, sorted_spans, 64)
 
-	// 5. Encode promoted dynamic columns with per-granule indexes & SIMD-friendly compression.
+	// 5. Encode promoted dynamic columns with per-granule indexes & SIMD-BP256 compression.
 	col_descs := make([]Promoted_Col_Desc, promoted_count, allocator)
 	defer delete(col_descs, allocator)
 
@@ -526,32 +561,46 @@ segment_encode_batch :: proc(
 				r0 := g * gran_rows
 				r1 := min(n, r0 + gran_rows)
 				rc := r1 - r0
+				all_pres := bitset_all_set(c.presence, r0, rc)
 
 				zmin := max(i64)
 				zmax := min(i64)
 				has_v: u8 = 0
-				for r := r0; r < r1; r += 1 {
-					if bitset_get(c.presence, r) {
-						v := c.i64_vals[r]
+				if all_pres {
+					has_v = 1
+					vals := c.i64_vals[r0:r1]
+					zmin = vals[0]
+					zmax = vals[0]
+					for v in vals[1:] {
 						if v < zmin {
 							zmin = v
 						}
 						if v > zmax {
 							zmax = v
 						}
-						has_v = 1
 					}
-				}
-				zones[g] = I64_Zone_Map{min_val = zmin, max_val = zmax, has_vals = has_v}
-
-				// Normalize absent rows to zmin so FOR bit-width stays minimal!
-				if has_v != 0 {
+				} else {
 					for r := r0; r < r1; r += 1 {
-						if !bitset_get(c.presence, r) {
-							c.i64_vals[r] = zmin
+						if bitset_get(c.presence, r) {
+							v := c.i64_vals[r]
+							if v < zmin {
+								zmin = v
+							}
+							if v > zmax {
+								zmax = v
+							}
+							has_v = 1
+						}
+					}
+					if has_v != 0 {
+						for r := r0; r < r1; r += 1 {
+							if !bitset_get(c.presence, r) {
+								c.i64_vals[r] = zmin
+							}
 						}
 					}
 				}
+				zones[g] = I64_Zone_Map{min_val = zmin, max_val = zmax, has_vals = has_v}
 
 				boff := append_padding(&out_bytes, 8)
 				for_i64_granule_encode(c.i64_vals[r0:r1], scratch_u64[:rc], &out_bytes)
@@ -569,22 +618,38 @@ segment_encode_batch :: proc(
 			for g := 0; g < gran_count; g += 1 {
 				r0 := g * gran_rows
 				r1 := min(n, r0 + gran_rows)
+				rc := r1 - r0
 				zmin: f64 = 0
 				zmax: f64 = 0
 				has_v: u8 = 0
-				for r := r0; r < r1; r += 1 {
-					if bitset_get(c.presence, r) {
-						v := c.f64_vals[r]
-						if has_v == 0 {
+				if bitset_all_set(c.presence, r0, rc) {
+					has_v = 1
+					vals := c.f64_vals[r0:r1]
+					zmin = vals[0]
+					zmax = vals[0]
+					for v in vals[1:] {
+						if v < zmin {
 							zmin = v
+						}
+						if v > zmax {
 							zmax = v
-							has_v = 1
-						} else {
-							if v < zmin {
+						}
+					}
+				} else {
+					for r := r0; r < r1; r += 1 {
+						if bitset_get(c.presence, r) {
+							v := c.f64_vals[r]
+							if has_v == 0 {
 								zmin = v
-							}
-							if v > zmax {
 								zmax = v
+								has_v = 1
+							} else {
+								if v < zmin {
+									zmin = v
+								}
+								if v > zmax {
+									zmax = v
+								}
 							}
 						}
 					}
@@ -613,15 +678,49 @@ segment_encode_batch :: proc(
 				delete(blocks, allocator)
 			}
 
+			// Deduplicate per-granule bloom inserts when dict_count <= 4096 (512B L1 stack bitset!).
+			use_seen := dict_count <= 4096
+			seen_words := int((dict_count + 63) / 64)
+			seen_bits: [64]u64
+
 			for g := 0; g < gran_count; g += 1 {
 				r0 := g * gran_rows
 				r1 := min(n, r0 + gran_rows)
 				rc := r1 - r0
 				g_bloom := blooms[g*int(bpg):(g+1)*int(bpg)]
+				all_pres := bitset_all_set(c.presence, r0, rc)
 
-				for r := r0; r < r1; r += 1 {
-					if bitset_get(c.presence, r) {
-						bloom_insert(g_bloom, hash64_mix(u64(c.str_dict_ids[r])))
+				if use_seen {
+					for sw := 0; sw < seen_words; sw += 1 {
+						seen_bits[sw] = 0
+					}
+					ids := c.str_dict_ids[r0:r1]
+					if all_pres {
+						for did in ids {
+							seen_bits[did >> 6] |= u64(1) << (did & 63)
+						}
+					} else {
+						for i := 0; i < rc; i += 1 {
+							if bitset_get(c.presence, r0 + i) {
+								did := ids[i]
+								seen_bits[did >> 6] |= u64(1) << (did & 63)
+							}
+						}
+					}
+					for sw := 0; sw < seen_words; sw += 1 {
+						w := seen_bits[sw]
+						for w != 0 {
+							bit := u32(bits.count_trailing_zeros(w))
+							did := u32(sw * 64) + bit
+							bloom_insert(g_bloom, hash64_mix(u64(did)))
+							w &= w - 1
+						}
+					}
+				} else {
+					for r := r0; r < r1; r += 1 {
+						if all_pres || bitset_get(c.presence, r) {
+							bloom_insert(g_bloom, hash64_mix(u64(c.str_dict_ids[r])))
+						}
 					}
 				}
 
@@ -660,7 +759,7 @@ segment_encode_batch :: proc(
 	dir_offset := append_padding(&out_bytes, 64)
 	append_raw_bytes(&out_bytes, &dir, size_of(Envelope_Directory))
 
-	// 7. Finalize 64-byte header with integrity checksum over the segment body.
+	// 7. Finalize 64-byte header with 4-way striped integrity checksum over the segment body.
 	hdr := Segment_Header {
 		magic              = KSEG_MAGIC,
 		version            = KSEG_FORMAT_VERSION,
