@@ -50,9 +50,10 @@ type GatewaySpec struct {
 }
 
 type KibaClusterSpec struct {
-	Shards  int32       `json:"shards"`
-	Engine  EngineSpec  `json:"engine,omitempty"`
-	Gateway GatewaySpec `json:"gateway,omitempty"`
+	Shards            int32       `json:"shards"`
+	ReplicationFactor int32       `json:"replicationFactor,omitempty"`
+	Engine            EngineSpec  `json:"engine,omitempty"`
+	Gateway           GatewaySpec `json:"gateway,omitempty"`
 }
 
 type KibaClusterStatus struct {
@@ -84,6 +85,9 @@ func (c *KibaCluster) WithDefaults() KibaCluster {
 	out := *c
 	if out.Spec.Shards < 1 {
 		out.Spec.Shards = 1
+	}
+	if out.Spec.ReplicationFactor < 1 {
+		out.Spec.ReplicationFactor = 1
 	}
 	if out.Spec.Engine.Image == "" {
 		out.Spec.Engine.Image = "ghcr.io/rvcas/kiba-engine:0.1.0"

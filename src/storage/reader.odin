@@ -361,10 +361,12 @@ segment_reconstruct_into_batch :: proc(
 	dst: ^batch.Event_Batch,
 	scratch: ^Scan_Scratch,
 	allocator := context.allocator,
+	vbucket_mask := u64(0),
 ) -> bool {
 	if r.header.row_count == 0 {
 		return true
 	}
+	filter_vb := vbucket_mask != 0 && vbucket_mask != max(u64)
 
 	pc := len(r.col_descs)
 	gran_rows := int(r.header.granule_rows)
@@ -437,6 +439,19 @@ segment_reconstruct_into_batch :: proc(
 		r0 := int(gm.row_offset)
 		rc := int(gm.row_count)
 
+		if filter_vb {
+			any_in_gran := false
+			for li := 0; li < rc; li += 1 {
+				if (vbucket_mask & (u64(1) << vbucket_of(r.shard_keys[r0+li]))) != 0 {
+					any_in_gran = true
+					break
+				}
+			}
+			if !any_in_gran {
+				continue
+			}
+		}
+
 		ts_slice, ts_ok := segment_decode_ts_granule(r, g, scratch)
 		if !ts_ok {
 			return false
@@ -470,6 +485,9 @@ segment_reconstruct_into_batch :: proc(
 
 		for li := 0; li < rc; li += 1 {
 			abs_row := r0 + li
+			if filter_vb && (vbucket_mask & (u64(1) << vbucket_of(r.shard_keys[abs_row]))) == 0 {
+				continue
+			}
 			batch.payload_builder_reset(&pb)
 
 			// Re-emit promoted attributes.

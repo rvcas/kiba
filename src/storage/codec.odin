@@ -91,6 +91,14 @@ hash64_mix :: #force_inline proc(x: u64) -> u64 {
 	return z ~ (z >> 31)
 }
 
+NUM_VBUCKETS :: 64
+
+// vbucket_of maps any 64-bit shard_key deterministically to a virtual bucket in [0, 64).
+// Matches Go's internal/shard.VBucket bit-for-bit for RF>1 disjoint reads & online rebalancing.
+vbucket_of :: #force_inline proc(shard_key: u64) -> u64 {
+	return hash64_mix(shard_key) & 63
+}
+
 // bitpack_byte_len returns the exact number of bytes required to pack count values
 // at bit_width bits per value (identical for SIMD-BP256 blocks + scalar tail).
 bitpack_byte_len :: #force_inline proc(count: int, bit_width: u8) -> int {

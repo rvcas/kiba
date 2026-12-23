@@ -49,6 +49,7 @@ agg_table_merge :: proc(dst: ^Agg_Table, src: ^Agg_Table) {
 Seg_Worker_Task :: struct {
 	p:            ^Plan_View,
 	segs:         []shard.Mapped_Segment,
+	vbucket_mask: u64,
 	allocator:    mem.Allocator,
 	stats:        shard.Shard_Scan_Stats,
 	matched_rows: u64,
@@ -62,6 +63,7 @@ scan_segments_worker :: proc(t: ^thread.Thread) {
 	scan_segments_into(
 		task.p,
 		task.segs,
+		task.vbucket_mask,
 		&task.stats,
 		&task.matched_rows,
 		&task.agg_tbl,
@@ -76,6 +78,7 @@ scan_segments_worker :: proc(t: ^thread.Thread) {
 execute_segments_parallel :: proc(
 	p: ^Plan_View,
 	segs: []shard.Mapped_Segment,
+	vbucket_mask: u64,
 	stats: ^shard.Shard_Scan_Stats,
 	matched_rows: ^u64,
 	agg_tbl: ^Agg_Table,
@@ -114,7 +117,7 @@ execute_segments_parallel :: proc(
 	// Fast single-threaded path for 0-1 active segments, 1 core, or Bloom-pruned trace point lookups
 	// where thread creation overhead exceeds the <100us sequential scan.
 	if active_count < 2 || cores == 1 || len(segs) < 2 || has_point_lookup {
-		scan_segments_into(p, segs, stats, matched_rows, agg_tbl, rows_out, allocator)
+		scan_segments_into(p, segs, vbucket_mask, stats, matched_rows, agg_tbl, rows_out, allocator)
 		return
 	}
 
@@ -151,9 +154,10 @@ execute_segments_parallel :: proc(
 		s0 := w * per_worker
 		s1 := min(len(segs), s0 + per_worker)
 		tasks[bi] = Seg_Worker_Task {
-			p         = p,
-			segs      = segs[s0:s1],
-			allocator = allocator,
+			p            = p,
+			segs         = segs[s0:s1],
+			vbucket_mask = vbucket_mask,
+			allocator    = allocator,
 		}
 		if mode == .Aggregate {
 			tasks[bi].agg_tbl = agg_table_init(p.aggs, allocator)
@@ -169,7 +173,7 @@ execute_segments_parallel :: proc(
 	}
 
 	// Execute worker 0's slice directly on the calling thread into the destination accumulators.
-	scan_segments_into(p, segs[0:inline_end], stats, matched_rows, agg_tbl, rows_out, allocator)
+	scan_segments_into(p, segs[0:inline_end], vbucket_mask, stats, matched_rows, agg_tbl, rows_out, allocator)
 
 	// Join background workers and merge partial stats / aggregates / rows.
 	for bi := 0; bi < n_bg; bi += 1 {
@@ -196,6 +200,7 @@ execute_segments_parallel :: proc(
 scan_segments_into :: proc(
 	p: ^Plan_View,
 	segs: []shard.Mapped_Segment,
+	vbucket_mask: u64,
 	stats: ^shard.Shard_Scan_Stats,
 	matched_rows: ^u64,
 	agg_tbl: ^Agg_Table,
@@ -341,6 +346,21 @@ scan_segments_into :: proc(
 						li := w*64 + bit
 						t := ts_slice[li]
 						if t < t_start || t > t_end {
+							sel_mask[w] &= ~(u64(1) << uint(bit))
+						}
+						word &= word - 1
+					}
+				}
+			}
+
+			if vbucket_mask != 0 && vbucket_mask != max(u64) {
+				sk_slice := r.shard_keys[r0 : r0+rc]
+				for w := 0; w < w_n; w += 1 {
+					word := sel_mask[w]
+					for word != 0 {
+						bit := int(bits.count_trailing_zeros(word))
+						li := w*64 + bit
+						if (vbucket_mask & (u64(1) << storage.vbucket_of(sk_slice[li]))) == 0 {
 							sel_mask[w] &= ~(u64(1) << uint(bit))
 						}
 						word &= word - 1

@@ -237,6 +237,7 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 				"args": []string{
 					"-addr", fmt.Sprintf(":%d", c.Spec.Gateway.Port),
 					"-shards", strings.Join(endpoints, ","),
+					"-rf", fmt.Sprintf("%d", c.Spec.ReplicationFactor),
 				},
 				"ports": []map[string]any{{
 					"name":          "http",

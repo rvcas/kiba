@@ -396,3 +396,281 @@ func TestGracefulSIGTERMFlushesMemtableAndRecovers(t *testing.T) {
 		t.Fatalf("expected %d recovered rows after SIGTERM, got %d", nRows, qr.MatchedRows)
 	}
 }
+
+func TestLiveRF2NodeFailureSurvivalAndRepair(t *testing.T) {
+	engineBin := findEngineBin()
+	if engineBin == "" {
+		t.Skip("kiba-engine binary not built (run `just test-cluster`)")
+	}
+
+	const numShards = 3
+	addrs := make([]string, numShards)
+	dirs := make([]string, numShards)
+	cmds := make([]*exec.Cmd, numShards)
+
+	startShard := func(idx int, dir string) *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command(engineBin, "serve", "--addr", addrs[idx], "--dir", dir, "--sync", "flush")
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start shard %d: %v", idx, err)
+		}
+		return cmd
+	}
+
+	for i := 0; i < numShards; i++ {
+		addrs[i] = pickFreeAddr(t)
+		dirs[i] = t.TempDir()
+		cmds[i] = startShard(i, dirs[i])
+	}
+	defer func() {
+		for _, cmd := range cmds {
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+		}
+	}()
+
+	coord, err := NewCoordinatorWithRF(addrs, 2, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewCoordinatorWithRF: %v", err)
+	}
+	defer coord.Close()
+
+	waitAllHealthy := func() {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			allOK := true
+			for _, h := range coord.Health() {
+				if !h.Healthy {
+					allOK = false
+				}
+			}
+			if allOK {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("shards not healthy in time: %+v", coord.Health())
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	waitAllHealthy()
+
+	baseTS := int64(1_735_000_000_000_000_000)
+	makeEvents := func(startIdx, count int) []wire.IngestEvent {
+		evs := make([]wire.IngestEvent, count)
+		for i := 0; i < count; i++ {
+			id := startIdx + i
+			evs[i] = wire.IngestEvent{
+				TimestampNS: baseTS + int64(id)*1_000_000_000,
+				ShardKey:    uint64(id*1009 + 17),
+				Kind:        wire.KindLog,
+				Severity:    17,
+				Attrs: map[string]any{
+					"service":    "checkout",
+					"latency_ms": int64(100),
+				},
+			}
+		}
+		return evs
+	}
+
+	// 1. Ingest 300 events with RF=2 -> 600 physical copies stored across 3 shards!
+	ing1, err := coord.Ingest(makeEvents(0, 300))
+	if err != nil {
+		t.Fatalf("RF=2 Ingest failed: %v", err)
+	}
+	if ing1.TotalWritten != 300 || ing1.ReplicatedCopies != 600 || ing1.ReplicationFactor != 2 {
+		t.Fatalf("unexpected RF=2 ingest result: %+v", ing1)
+	}
+	if err := coord.FlushAll(); err != nil {
+		t.Fatalf("FlushAll failed: %v", err)
+	}
+
+	// 2. Query while all 3 shards healthy -> must return EXACT 300 rows (ZERO double counting!).
+	q1, err := coord.QueryDSL(`@all | service == "checkout" | by(service) -> count(), avg(latency_ms)`, baseTS+10_000*1_000_000_000)
+	if err != nil {
+		t.Fatalf("RF=2 healthy query failed: %v", err)
+	}
+	if q1.MatchedRows != 300 || q1.FailoverUsed || len(q1.AggRows) != 1 || q1.AggRows[0].RowCount != 300 {
+		t.Fatalf("expected exact 300 rows without failover, got %+v", q1)
+	}
+
+	// 3. HARD-KILL Shard 1 (SIGKILL) -> automatic replica failover must return all 300 rows with zero errors!
+	_ = cmds[1].Process.Kill()
+	_, _ = cmds[1].Process.Wait()
+	cmds[1] = nil
+
+	qFail, err := coord.QueryDSL(`@all | service == "checkout" | by(service) -> count(), avg(latency_ms)`, baseTS+10_000*1_000_000_000)
+	if err != nil {
+		t.Fatalf("RF=2 failover query with Shard 1 dead failed: %v", err)
+	}
+	if qFail.MatchedRows != 300 || !qFail.FailoverUsed || qFail.AggRows[0].RowCount != 300 {
+		t.Fatalf("expected 300 rows via failover with Shard 1 dead, got %+v", qFail)
+	}
+
+	// 4. Write 60 MORE events while Shard 1 is dead -> write quorum (W=1 for RF=2) must succeed!
+	ing2, err := coord.Ingest(makeEvents(300, 60))
+	if err != nil {
+		t.Fatalf("RF=2 degraded ingest while Shard 1 dead failed: %v", err)
+	}
+	if ing2.TotalWritten != 60 || len(ing2.DegradedShards) != 1 {
+		t.Fatalf("expected 60 written with 1 degraded shard, got %+v", ing2)
+	}
+
+	qAfterWrite, err := coord.QueryDSL(`@all | service == "checkout"`, baseTS+10_000*1_000_000_000)
+	if err != nil {
+		t.Fatalf("query after degraded write failed: %v", err)
+	}
+	if qAfterWrite.MatchedRows != 360 || !qAfterWrite.FailoverUsed {
+		t.Fatalf("expected 360 rows with Shard 1 dead, got %+v", qAfterWrite)
+	}
+
+	// 5. Replace Shard 1 with a brand-new WIPED EMPTY disk and run Rebalance() to heal its missing replicas!
+	freshDir1 := t.TempDir()
+	cmds[1] = startShard(1, freshDir1)
+	waitAllHealthy()
+
+	reb, err := coord.Rebalance()
+	if err != nil {
+		t.Fatalf("Rebalance repair failed: %v", err)
+	}
+	if reb.VBucketsCopied == 0 || reb.RowsCopied == 0 {
+		t.Fatalf("expected Rebalance to copy missing vbuckets to wiped Shard 1, got %+v", reb)
+	}
+
+	// 6. Prove Shard 1 is fully healed by HARD-KILLING Shard 2 now -> Shard 1 + Shard 0 must serve all 360 rows!
+	_ = cmds[2].Process.Kill()
+	_, _ = cmds[2].Process.Wait()
+	cmds[2] = nil
+
+	qHealed, err := coord.QueryDSL(`@all | service == "checkout"`, baseTS+10_000*1_000_000_000)
+	if err != nil {
+		t.Fatalf("query after healing Shard 1 & killing Shard 2 failed: %v", err)
+	}
+	if qHealed.MatchedRows != 360 || !qHealed.FailoverUsed {
+		t.Fatalf("expected all 360 rows surviving Shard 2 death after healing Shard 1, got %+v", qHealed)
+	}
+}
+
+func TestLiveScaleOutTwoToThreeOnlineRebalance(t *testing.T) {
+	engineBin := findEngineBin()
+	if engineBin == "" {
+		t.Skip("kiba-engine binary not built (run `just test-cluster`)")
+	}
+
+	addrs := []string{pickFreeAddr(t), pickFreeAddr(t), pickFreeAddr(t)}
+	cmds := make([]*exec.Cmd, 3)
+
+	startOne := func(i int) {
+		t.Helper()
+		cmd := exec.Command(engineBin, "serve", "--addr", addrs[i], "--dir", t.TempDir(), "--sync", "flush")
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start shard %d: %v", i, err)
+		}
+		cmds[i] = cmd
+	}
+	defer func() {
+		for _, cmd := range cmds {
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+		}
+	}()
+
+	// Start 2-shard cluster first, ingest 300 events, flush to .kseg.
+	startOne(0)
+	startOne(1)
+
+	coord2, err := NewCoordinator(addrs[:2], 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewCoordinator(2): %v", err)
+	}
+	defer coord2.Close()
+
+	waitHealthy := func(c *Coordinator) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			allOK := true
+			for _, h := range c.Health() {
+				if !h.Healthy {
+					allOK = false
+				}
+			}
+			if allOK {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("shards not healthy: %+v", c.Health())
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	waitHealthy(coord2)
+
+	baseTS := int64(1_735_000_000_000_000_000)
+	const nRows = 300
+	evs := make([]wire.IngestEvent, nRows)
+	for i := 0; i < nRows; i++ {
+		evs[i] = wire.IngestEvent{
+			TimestampNS: baseTS + int64(i)*1_000_000_000,
+			ShardKey:    uint64(i*7919 + 3),
+			Kind:        wire.KindSpan,
+			Severity:    9,
+			Attrs:       map[string]any{"service": "search", "latency_ms": int64(42)},
+		}
+	}
+	if _, err := coord2.Ingest(evs); err != nil {
+		t.Fatalf("2-shard Ingest failed: %v", err)
+	}
+	if err := coord2.FlushAll(); err != nil {
+		t.Fatalf("2-shard FlushAll failed: %v", err)
+	}
+
+	// Scale out: boot empty Shard 2 and switch to 3-shard coordinator.
+	startOne(2)
+	coord3, err := NewCoordinator(addrs, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewCoordinator(3): %v", err)
+	}
+	defer coord3.Close()
+	waitHealthy(coord3)
+
+	// Confirm Shard 2 starts with 0 rows before Rebalance().
+	if h2 := coord3.Health()[2]; h2.TotalSegmentRows != 0 || h2.MemtableRows != 0 {
+		t.Fatalf("expected empty Shard 2 before rebalance, got %+v", h2)
+	}
+
+	// Run online virtual-bucket rebalance!
+	reb, err := coord3.Rebalance()
+	if err != nil {
+		t.Fatalf("Rebalance 2->3 failed: %v", err)
+	}
+	if reb.VBucketsCopied == 0 || reb.RowsCopied == 0 || reb.RowsPruned != reb.RowsCopied {
+		t.Fatalf("unexpected 2->3 rebalance telemetry: %+v", reb)
+	}
+
+	// Verify all 3 shards hold balanced rows and sum to exact 300 (zero loss, zero duplicates)!
+	var sumRows uint64
+	for i, h := range coord3.Health() {
+		if h.TotalSegmentRows == 0 {
+			t.Fatalf("shard %d still empty after rebalance: %+v", i, h)
+		}
+		sumRows += h.TotalSegmentRows
+	}
+	if sumRows != nRows {
+		t.Fatalf("total segment rows across 3 shards = %d, want exact %d", sumRows, nRows)
+	}
+
+	qr, err := coord3.QueryDSL(`@all | service == "search"`, baseTS+10_000*1_000_000_000)
+	if err != nil {
+		t.Fatalf("post-rebalance query failed: %v", err)
+	}
+	if qr.MatchedRows != nRows {
+		t.Fatalf("post-rebalance matched_rows=%d, want %d", qr.MatchedRows, nRows)
+	}
+}

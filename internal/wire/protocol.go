@@ -17,31 +17,38 @@ import (
 )
 
 const (
-	wireMagic        = "KIBA"
-	wireVersion      = 1
-	frameHeaderSize  = 12
-	walRowHeaderSize = 48
-	pongPayloadSize  = 56
-	resultHeaderSize = 56
-	maxFrameBytes    = 128 * 1024 * 1024
+	wireMagic          = "KIBA"
+	wireVersion        = 1
+	frameHeaderSize    = 12
+	walRowHeaderSize   = 48
+	pongPayloadSize    = 56
+	resultHeaderSize   = 56
+	maxFrameBytes      = 128 * 1024 * 1024
+	FlagHasVBucketMask = uint16(1 << 0)
 )
 
 type Op uint8
 
 const (
-	OpPing        Op = 0x01
-	OpIngestBatch Op = 0x02
-	OpFlush       Op = 0x03
-	OpCompact     Op = 0x04
-	OpQueryPlan   Op = 0x05
-	OpQueryDSL    Op = 0x06
+	OpPing           Op = 0x01
+	OpIngestBatch    Op = 0x02
+	OpFlush          Op = 0x03
+	OpCompact        Op = 0x04
+	OpQueryPlan      Op = 0x05
+	OpQueryDSL       Op = 0x06
+	OpVBucketCounts  Op = 0x07
+	OpExportVBuckets Op = 0x08
+	OpPruneVBuckets  Op = 0x09
 
-	OpPong        Op = 0x81
-	OpIngestAck   Op = 0x82
-	OpOk          Op = 0x83
-	OpCompactAck  Op = 0x84
-	OpQueryResult Op = 0x85
-	OpError       Op = 0xFF
+	OpPong              Op = 0x81
+	OpIngestAck         Op = 0x82
+	OpOk                Op = 0x83
+	OpCompactAck        Op = 0x84
+	OpQueryResult       Op = 0x85
+	OpVBucketCountsAck  Op = 0x86
+	OpExportAck         Op = 0x87
+	OpPruneAck          Op = 0x88
+	OpError             Op = 0xFF
 )
 
 // EventKind mirrors Odin's batch.Event_Kind.
@@ -357,6 +364,10 @@ func (c *ShardClient) ensureConn() (net.Conn, error) {
 }
 
 func (c *ShardClient) roundTrip(op Op, body []byte) (Op, []byte, error) {
+	return c.roundTripFlags(op, 0, body)
+}
+
+func (c *ShardClient) roundTripFlags(op Op, flags uint16, body []byte) (Op, []byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -367,7 +378,7 @@ func (c *ShardClient) roundTrip(op Op, body []byte) (Op, []byte, error) {
 		}
 		_ = conn.SetDeadline(time.Now().Add(c.timeout))
 
-		if err := writeFrame(conn, op, body); err != nil {
+		if err := writeFrame(conn, op, flags, body); err != nil {
 			_ = c.conn.Close()
 			c.conn = nil
 			if attempt == 0 {
@@ -393,12 +404,12 @@ func (c *ShardClient) roundTrip(op Op, body []byte) (Op, []byte, error) {
 	return 0, nil, errors.New("kiba wire roundtrip failed")
 }
 
-func writeFrame(w io.Writer, op Op, body []byte) error {
+func writeFrame(w io.Writer, op Op, flags uint16, body []byte) error {
 	var hdr [frameHeaderSize]byte
 	copy(hdr[0:4], wireMagic)
 	hdr[4] = wireVersion
 	hdr[5] = uint8(op)
-	binary.LittleEndian.PutUint16(hdr[6:8], 0)
+	binary.LittleEndian.PutUint16(hdr[6:8], flags)
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(body)))
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
@@ -471,7 +482,14 @@ func (c *ShardClient) IngestBatch(events []IngestEvent) (uint32, error) {
 	if len(events) == 0 {
 		return 0, nil
 	}
-	payload := EncodeIngestBatch(events)
+	return c.IngestRawBatch(EncodeIngestBatch(events))
+}
+
+// IngestRawBatch streams a pre-encoded INGEST_BATCH payload (e.g. directly from ExportVBuckets).
+func (c *ShardClient) IngestRawBatch(payload []byte) (uint32, error) {
+	if len(payload) < 4 {
+		return 0, nil
+	}
 	op, body, err := c.roundTrip(OpIngestBatch, payload)
 	if err != nil {
 		return 0, err
@@ -505,7 +523,21 @@ func (c *ShardClient) Compact() (uint32, error) {
 }
 
 func (c *ShardClient) QueryPlan(planBytes []byte) (*PartialResult, error) {
-	op, body, err := c.roundTrip(OpQueryPlan, planBytes)
+	return c.QueryPlanMasked(planBytes, 0)
+}
+
+func (c *ShardClient) QueryPlanMasked(planBytes []byte, vbucketMask uint64) (*PartialResult, error) {
+	var op Op
+	var body []byte
+	var err error
+	if vbucketMask != 0 {
+		req := make([]byte, 8+len(planBytes))
+		binary.LittleEndian.PutUint64(req[0:8], vbucketMask)
+		copy(req[8:], planBytes)
+		op, body, err = c.roundTripFlags(OpQueryPlan, FlagHasVBucketMask, req)
+	} else {
+		op, body, err = c.roundTrip(OpQueryPlan, planBytes)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -516,12 +548,27 @@ func (c *ShardClient) QueryPlan(planBytes []byte) (*PartialResult, error) {
 }
 
 func (c *ShardClient) QueryDSL(dsl string, nowNS int64) (*PartialResult, error) {
-	req := make([]byte, 12+len(dsl))
-	binary.LittleEndian.PutUint64(req[0:8], uint64(nowNS))
-	binary.LittleEndian.PutUint32(req[8:12], uint32(len(dsl)))
-	copy(req[12:], dsl)
+	return c.QueryDSLMasked(dsl, nowNS, 0)
+}
 
-	op, body, err := c.roundTrip(OpQueryDSL, req)
+func (c *ShardClient) QueryDSLMasked(dsl string, nowNS int64, vbucketMask uint64) (*PartialResult, error) {
+	var op Op
+	var body []byte
+	var err error
+	if vbucketMask != 0 {
+		req := make([]byte, 20+len(dsl))
+		binary.LittleEndian.PutUint64(req[0:8], vbucketMask)
+		binary.LittleEndian.PutUint64(req[8:16], uint64(nowNS))
+		binary.LittleEndian.PutUint32(req[16:20], uint32(len(dsl)))
+		copy(req[20:], dsl)
+		op, body, err = c.roundTripFlags(OpQueryDSL, FlagHasVBucketMask, req)
+	} else {
+		req := make([]byte, 12+len(dsl))
+		binary.LittleEndian.PutUint64(req[0:8], uint64(nowNS))
+		binary.LittleEndian.PutUint32(req[8:12], uint32(len(dsl)))
+		copy(req[12:], dsl)
+		op, body, err = c.roundTrip(OpQueryDSL, req)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -529,6 +576,50 @@ func (c *ShardClient) QueryDSL(dsl string, nowNS int64) (*PartialResult, error) 
 		return nil, errors.New("unexpected response to QUERY_DSL")
 	}
 	return DecodePartialResult(body)
+}
+
+// VBucketCounts returns per-vbucket [0..64) row counts stored on this shard.
+func (c *ShardClient) VBucketCounts() ([64]uint64, error) {
+	var counts [64]uint64
+	op, body, err := c.roundTrip(OpVBucketCounts, nil)
+	if err != nil {
+		return counts, err
+	}
+	if op != OpVBucketCountsAck || len(body) < 64*8 {
+		return counts, errors.New("malformed VBUCKET_COUNTS_ACK")
+	}
+	for i := 0; i < 64; i++ {
+		counts[i] = binary.LittleEndian.Uint64(body[i*8 : (i+1)*8])
+	}
+	return counts, nil
+}
+
+// ExportVBuckets fetches all rows matching exportMask encoded in raw INGEST_BATCH format.
+func (c *ShardClient) ExportVBuckets(exportMask uint64) ([]byte, error) {
+	var req [8]byte
+	binary.LittleEndian.PutUint64(req[:], exportMask)
+	op, body, err := c.roundTrip(OpExportVBuckets, req[:])
+	if err != nil {
+		return nil, err
+	}
+	if op != OpExportAck || len(body) < 4 {
+		return nil, errors.New("malformed EXPORT_ACK")
+	}
+	return body, nil
+}
+
+// PruneVBuckets atomically drops all rows outside keepMask from this shard.
+func (c *ShardClient) PruneVBuckets(keepMask uint64) (uint64, error) {
+	var req [8]byte
+	binary.LittleEndian.PutUint64(req[:], keepMask)
+	op, body, err := c.roundTrip(OpPruneVBuckets, req[:])
+	if err != nil {
+		return 0, err
+	}
+	if op != OpPruneAck || len(body) < 8 {
+		return 0, errors.New("malformed PRUNE_ACK")
+	}
+	return binary.LittleEndian.Uint64(body[0:8]), nil
 }
 
 type byteReader struct {

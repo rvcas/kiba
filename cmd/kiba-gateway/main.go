@@ -125,22 +125,31 @@ func newHTTPHandler(coord *cluster.Coordinator, reg *metrics.Registry) http.Hand
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		shards := coord.Health()
+		healthy := make([]bool, len(shards))
 		allHealthy := true
-		for _, s := range shards {
+		for i, s := range shards {
+			healthy[i] = s.Healthy
 			if !s.Healthy {
 				allHealthy = false
 			}
 		}
+		_, quorumOK := coord.Ring().ReadMasks(healthy)
 		status := "ok"
 		code := http.StatusOK
 		if !allHealthy {
-			status = "degraded"
-			code = http.StatusServiceUnavailable
+			if quorumOK == nil {
+				status = "degraded_ha"
+				code = http.StatusOK
+			} else {
+				status = "degraded"
+				code = http.StatusServiceUnavailable
+			}
 		}
 		writeJSON(w, code, map[string]any{
-			"status":  status,
-			"service": "kiba-gateway",
-			"shards":  shards,
+			"status":             status,
+			"service":            "kiba-gateway",
+			"replication_factor": coord.ReplicationFactor(),
+			"shards":             shards,
 		})
 	})
 
@@ -338,12 +347,24 @@ func newHTTPHandler(coord *cluster.Coordinator, reg *metrics.Registry) http.Hand
 		writeJSON(w, http.StatusOK, map[string]any{"status": "compacted", "compacted_per_shard": counts})
 	})
 
+	// POST /v1/admin/rebalance migrates historical virtual buckets across newly added shards
+	// and repairs under-replicated virtual buckets after node recovery.
+	mux.HandleFunc("POST /v1/admin/rebalance", func(w http.ResponseWriter, _ *http.Request) {
+		res, err := coord.Rebalance()
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
 	return mux
 }
 
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	shardsFlag := flag.String("shards", "127.0.0.1:9100", "Comma-separated Odin shard host:port addresses")
+	rf := flag.Int("rf", 1, "Replication factor per virtual bucket (1..N)")
 	timeout := flag.Duration("timeout", 15*time.Second, "Per-shard RPC timeout")
 	flag.Parse()
 
@@ -354,7 +375,7 @@ func main() {
 		}
 	}
 
-	coord, err := cluster.NewCoordinator(shardAddrs, *timeout)
+	coord, err := cluster.NewCoordinatorWithRF(shardAddrs, *rf, *timeout)
 	if err != nil {
 		log.Fatalf("coordinator init failed: %v", err)
 	}
@@ -371,7 +392,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("kiba-gateway listening on %s -> shards=%v", *addr, shardAddrs)
+		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d", *addr, shardAddrs, coord.ReplicationFactor())
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}

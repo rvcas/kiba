@@ -122,7 +122,8 @@ func TestReconcileClusterCreateReadyAndScale(t *testing.T) {
 			Generation: 1,
 		},
 		Spec: api.KibaClusterSpec{
-			Shards: 3,
+			Shards:            3,
+			ReplicationFactor: 2,
 			Engine: api.EngineSpec{
 				FlushInterval:    "15s",
 				CompactThreshold: 6,
@@ -162,11 +163,11 @@ func TestReconcileClusterCreateReadyAndScale(t *testing.T) {
 		}
 	}
 
-	// Verify Gateway Deployment received all 3 headless shard DNS endpoints AND Prometheus annotations!
+	// Verify Gateway Deployment received all 3 headless shard DNS endpoints, -rf 2, AND Prometheus annotations!
 	gwArgs := extractContainerArgs(t, mock.objects[gwPath])
 	want3 := strings.Join(ShardEndpoints("obs", "kiba-system", 3), ",")
-	if !containsArg(gwArgs, want3) {
-		t.Fatalf("gateway args %v missing 3-shard DNS list %q", gwArgs, want3)
+	if !containsArg(gwArgs, want3) || !containsArg(gwArgs, "-rf") || !containsArg(gwArgs, "2") {
+		t.Fatalf("gateway args %v missing 3-shard DNS list %q or -rf 2", gwArgs, want3)
 	}
 	gwMeta := mock.objects[gwPath]["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)
 	ann := gwMeta["annotations"].(map[string]any)

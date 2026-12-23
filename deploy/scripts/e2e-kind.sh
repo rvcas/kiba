@@ -73,7 +73,7 @@ helm upgrade --install kiba-op deploy/helm/kiba \
   --set operator.resyncInterval=3s \
   --wait --timeout 120s
 
-echo "--> Applying 2-shard KibaCluster CR..."
+echo "--> Applying 2-shard HA (RF=2) KibaCluster CR..."
 cat <<EOF | kubectl -n "$NAMESPACE" apply -f -
 apiVersion: kiba.dev/v1alpha1
 kind: KibaCluster
@@ -81,6 +81,7 @@ metadata:
   name: e2e
 spec:
   shards: 2
+  replicationFactor: 2
   engine:
     image: ${ENGINE_IMG}
     imagePullPolicy: Never
@@ -271,13 +272,18 @@ wait_cluster_ready 3 1
 
 start_port_forward
 
-echo "--> Verifying 3-shard health and data durability after scale-out..."
+echo "--> Verifying 3-shard RF=2 health and triggering online virtual-bucket rebalance..."
 health3=$(curl -fsS "http://127.0.0.1:${LOCAL_PORT}/healthz")
-echo "$health3" | jq -e '.status == "ok" and (.shards | length) == 3 and ([.shards[].healthy] | all)' >/dev/null
+echo "$health3" | jq -e '.status == "ok" and .replication_factor == 2 and (.shards | length) == 3 and ([.shards[].healthy] | all)' >/dev/null
 
+reb=$(curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/admin/rebalance")
+echo "    Rebalance response: $reb"
+echo "$reb" | jq -e '.status == "rebalanced" and .shards_online == 3' >/dev/null
+
+echo "--> Verifying exact RF=2 query count (zero double-counting) after scale-out + rebalance..."
 qres3=$(curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/query" \
   -H "Content-Type: application/json" \
   -d '{"dsl": "@all | service == \"checkout\" && sev >= error", "now_ns": 1735000100000000000}')
 echo "$qres3" | jq -e '.matched_rows == 2 and .shards_queried == 3' >/dev/null
 
-echo "=== Kiba kind E2E PASSED (Operator + Helm + OTLP + KQL + Prometheus + 2->3 Shard Scale) ==="
+echo "=== Kiba kind E2E PASSED (Operator + Helm + OTLP + KQL + Prometheus + RF=2 + 2->3 Rebalance) ==="

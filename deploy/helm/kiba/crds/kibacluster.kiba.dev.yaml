@@ -49,6 +49,12 @@ spec:
                   minimum: 1
                   maximum: 1024
                   description: Number of independent Odin storage shard Pods.
+                replicationFactor:
+                  type: integer
+                  minimum: 1
+                  maximum: 5
+                  default: 1
+                  description: Number of shard replicas per virtual bucket (RF=2/3 enables automatic node-failure survival).
                 engine:
                   type: object
                   properties:

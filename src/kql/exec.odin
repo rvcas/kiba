@@ -1119,6 +1119,7 @@ execute_plan_ex :: proc(
 	plan_bytes: []u8,
 	wire_out: ^[dynamic]u8,
 	allocator := context.allocator,
+	vbucket_mask := u64(0),
 ) -> (
 	res: Query_Result,
 	ok: bool,
@@ -1164,13 +1165,17 @@ execute_plan_ex :: proc(
 	sev_str_buf: [8]u8
 
 	// 1. Execute across all mmap'd .kseg segments in parallel across CPU cores!
-	execute_segments_parallel(&p, s.segments[:], &res.stats, &res.matched_rows, &agg_tbl, &rows_out, allocator)
+	execute_segments_parallel(&p, s.segments[:], vbucket_mask, &res.stats, &res.matched_rows, &agg_tbl, &rows_out, allocator)
 
 	// 2. Fold in hot uncommitted memtable rows!
+	filter_vb := vbucket_mask != 0 && vbucket_mask != max(u64)
 	mem_n := int(s.memtable.count)
 	if mem_n > 0 && (!has_time || (s.memtable.max_ts_ns >= t_start && s.memtable.min_ts_ns <= t_end)) {
 		res.stats.memtable_rows_scanned = u64(mem_n)
 		for i := 0; i < mem_n; i += 1 {
+			if filter_vb && (vbucket_mask & (u64(1) << storage.vbucket_of(s.memtable.shard_keys[i]))) == 0 {
+				continue
+			}
 			if has_time && (s.memtable.timestamps_ns[i] < t_start || s.memtable.timestamps_ns[i] > t_end) {
 				continue
 			}

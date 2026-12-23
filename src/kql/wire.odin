@@ -226,8 +226,9 @@ execute_plan_wire :: proc(
 	plan_bytes: []u8,
 	out: ^[dynamic]u8,
 	allocator := context.allocator,
+	vbucket_mask := u64(0),
 ) -> bool {
-	res, ok := execute_plan_ex(s, plan_bytes, out, allocator)
+	res, ok := execute_plan_ex(s, plan_bytes, out, allocator, vbucket_mask)
 	if !ok {
 		return false
 	}
@@ -242,6 +243,7 @@ execute_dsl_wire :: proc(
 	now_ns: i64,
 	out: ^[dynamic]u8,
 	allocator := context.allocator,
+	vbucket_mask := u64(0),
 ) -> (err_msg: string, ok: bool) {
 	plan_bytes, cerr, cok := compile_dsl_to_plan(dsl, now_ns, allocator)
 	if !cok {
@@ -249,7 +251,7 @@ execute_dsl_wire :: proc(
 	}
 	defer delete(plan_bytes)
 
-	if !execute_plan_wire(s, plan_bytes[:], out, allocator) {
+	if !execute_plan_wire(s, plan_bytes[:], out, allocator, vbucket_mask) {
 		return "invalid KPLN query plan", false
 	}
 	return "", true

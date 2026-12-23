@@ -35,6 +35,8 @@ spec:
             - ":{{ .Values.gateway.service.port }}"
             - "-shards"
             - "{{ include "kiba.shardEndpoints" . }}"
+            - "-rf"
+            - "{{ .Values.engine.replicationFactor }}"
           ports:
             - name: http
               containerPort: {{ .Values.gateway.service.port }}

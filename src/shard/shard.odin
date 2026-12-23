@@ -539,3 +539,143 @@ shard_stats :: proc(s: ^Shard) -> Shard_Stats {
 	}
 	return st
 }
+
+// shard_vbucket_counts counts rows per virtual bucket [0..64) across all segments + hot memtable.
+shard_vbucket_counts :: proc(s: ^Shard) -> (counts: [storage.NUM_VBUCKETS]u64) {
+	for seg in s.segments {
+		for sk in seg.reader.shard_keys {
+			counts[storage.vbucket_of(sk)] += 1
+		}
+	}
+	for i := 0; i < int(s.memtable.count); i += 1 {
+		counts[storage.vbucket_of(s.memtable.shard_keys[i])] += 1
+	}
+	return counts
+}
+
+// shard_export_vbuckets reconstructs every row belonging to vbucket_mask across all mmap'd segments
+// and hot memtable into dst for zero-copy streaming to peer shards during scale-out or replica repair.
+shard_export_vbuckets :: proc(s: ^Shard, vbucket_mask: u64, dst: ^batch.Event_Batch, allocator := context.allocator) -> bool {
+	if vbucket_mask == 0 {
+		return true
+	}
+	for &seg in s.segments {
+		if !storage.segment_reconstruct_into_batch(&seg.reader, dst, &s.scratch, allocator, vbucket_mask) {
+			return false
+		}
+	}
+	for i := 0; i < int(s.memtable.count); i += 1 {
+		if (vbucket_mask & (u64(1) << storage.vbucket_of(s.memtable.shard_keys[i]))) == 0 {
+			continue
+		}
+		env := batch.Event_Envelope {
+			timestamp_ns = s.memtable.timestamps_ns[i],
+			shard_key    = s.memtable.shard_keys[i],
+			kind         = s.memtable.kinds[i],
+			severity     = s.memtable.severities[i],
+			trace_id     = s.memtable.trace_ids[i],
+			span_id      = s.memtable.span_ids[i],
+		}
+		if !batch.batch_append(dst, env, batch.batch_payload(&s.memtable, u32(i))) {
+			return false
+		}
+	}
+	return true
+}
+
+// shard_prune_vbuckets removes all rows NOT in keep_mask from the shard cleanly and atomically:
+//   - Segments 100% inside keep_mask are untouched (O(1), zero I/O).
+//   - Segments 100% outside keep_mask are unmapped and unlinked immediately (O(1)).
+//   - Mixed segments are rewritten with only keep_mask rows atomically and swapped in.
+shard_prune_vbuckets :: proc(s: ^Shard, keep_mask: u64) -> (pruned_rows: u64, ok: bool) {
+	if s.memtable.count > 0 {
+		if !shard_flush(s) {
+			return 0, false
+		}
+	}
+
+	new_list := make([dynamic]Mapped_Segment, 0, len(s.segments), s.allocator)
+	for &seg in s.segments {
+		keep_n: u64 = 0
+		drop_n: u64 = 0
+		for sk in seg.reader.shard_keys {
+			if (keep_mask & (u64(1) << storage.vbucket_of(sk))) != 0 {
+				keep_n += 1
+			} else {
+				drop_n += 1
+			}
+		}
+
+		if drop_n == 0 {
+			append(&new_list, seg)
+			continue
+		}
+
+		pruned_rows += drop_n
+
+		if keep_n == 0 {
+			old_path := make([]u8, len(seg.path), s.allocator)
+			copy(old_path, seg.path)
+			mapped_segment_close(&seg)
+			_ = os.remove(string(old_path))
+			delete(old_path, s.allocator)
+			continue
+		}
+
+		// Mixed segment: reconstruct only kept rows into a fresh immutable .kseg segment.
+		kept_batch := batch.batch_init(u32(keep_n), max(4096, int(len(seg.mapped))), s.allocator)
+		if !storage.segment_reconstruct_into_batch(&seg.reader, &kept_batch, &s.scratch, s.allocator, keep_mask) {
+			batch.batch_destroy(&kept_batch, s.allocator)
+			// Keep old list intact on error.
+			delete(new_list)
+			return 0, false
+		}
+
+		raw, _ := storage.segment_encode_batch(&kept_batch, s.opts.write_opts, s.allocator)
+		batch.batch_destroy(&kept_batch, s.allocator)
+
+		hdr := (^storage.Segment_Header)(raw_data(raw))^
+		seg_id := s.next_seg_id
+		s.next_seg_id += 1
+		lvl := seg.level
+
+		filename := fmt.aprintf(
+			"seg_%08d_L%d_%d_%d.kseg",
+			seg_id,
+			lvl,
+			hdr.min_ts_ns,
+			hdr.max_ts_ns,
+			allocator = s.allocator,
+		)
+		full_path := join_path(s.dir, filename, s.allocator)
+		delete(filename, s.allocator)
+
+		wrote := write_file_atomic(full_path, raw[:], s.opts.sync_mode != .None, s.allocator)
+		delete(raw)
+		if !wrote {
+			delete(full_path, s.allocator)
+			delete(new_list)
+			return 0, false
+		}
+
+		new_seg, mop_ok := mapped_segment_open(full_path, seg_id, lvl, false, s.allocator)
+		delete(full_path, s.allocator)
+		if !mop_ok {
+			delete(new_list)
+			return 0, false
+		}
+
+		old_path := make([]u8, len(seg.path), s.allocator)
+		copy(old_path, seg.path)
+		mapped_segment_close(&seg)
+		_ = os.remove(string(old_path))
+		delete(old_path, s.allocator)
+
+		append(&new_list, new_seg)
+	}
+
+	delete(s.segments)
+	s.segments = new_list
+	sort_segments(s.segments[:])
+	return pruned_rows, true
+}

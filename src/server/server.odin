@@ -14,22 +14,29 @@ import "../shard"
 
 WIRE_MAGIC :: [4]u8{'K', 'I', 'B', 'A'}
 WIRE_VERSION :: u8(1)
+WIRE_FLAG_HAS_VBUCKET_MASK :: u16(1 << 0)
 MAX_FRAME_BYTES :: 128 * 1024 * 1024 // 128 MiB safety guard
 
 Wire_Op :: enum u8 {
-	Ping         = 0x01,
-	Ingest_Batch = 0x02,
-	Flush        = 0x03,
-	Compact      = 0x04,
-	Query_Plan   = 0x05,
-	Query_Dsl    = 0x06,
+	Ping               = 0x01,
+	Ingest_Batch       = 0x02,
+	Flush              = 0x03,
+	Compact            = 0x04,
+	Query_Plan         = 0x05,
+	Query_Dsl          = 0x06,
+	Vbucket_Counts     = 0x07,
+	Export_Vbuckets    = 0x08,
+	Prune_Vbuckets     = 0x09,
 
-	Pong         = 0x81,
-	Ingest_Ack   = 0x82,
-	Ok           = 0x83,
-	Compact_Ack  = 0x84,
-	Query_Result = 0x85,
-	Error        = 0xFF,
+	Pong               = 0x81,
+	Ingest_Ack         = 0x82,
+	Ok                 = 0x83,
+	Compact_Ack        = 0x84,
+	Query_Result       = 0x85,
+	Vbucket_Counts_Ack = 0x86,
+	Export_Ack         = 0x87,
+	Prune_Ack          = 0x88,
+	Error              = 0xFF,
 }
 
 Wire_Frame_Header :: struct #packed {
@@ -294,9 +301,19 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 
 		case .Query_Plan:
+			vbucket_mask: u64 = 0
+			plan_off := 0
+			if (u16(hdr.flags) & WIRE_FLAG_HAS_VBUCKET_MASK) != 0 {
+				if body_len < 8 {
+					if !send_error(client, "truncated vbucket_mask in QUERY_PLAN") { return }
+					continue
+				}
+				vbucket_mask = u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
+				plan_off = 8
+			}
 			// Shared read lock allows unlimited concurrent queries to run in parallel!
 			sync.rw_mutex_shared_lock(&srv.rw)
-			ok := kql.execute_plan_wire(srv.sh, req_buf[:body_len], &resp_buf)
+			ok := kql.execute_plan_wire(srv.sh, req_buf[plan_off:body_len], &resp_buf, context.allocator, vbucket_mask)
 			sync.rw_mutex_shared_unlock(&srv.rw)
 			if !ok {
 				if !send_error(client, "invalid KPLN query plan") { return }
@@ -305,20 +322,30 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 
 		case .Query_Dsl:
-			if body_len < 12 {
+			vbucket_mask: u64 = 0
+			off := 0
+			if (u16(hdr.flags) & WIRE_FLAG_HAS_VBUCKET_MASK) != 0 {
+				if body_len < 8 {
+					if !send_error(client, "truncated vbucket_mask in QUERY_DSL") { return }
+					continue
+				}
+				vbucket_mask = u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
+				off = 8
+			}
+			if off + 12 > body_len {
 				if !send_error(client, "truncated QUERY_DSL payload") { return }
 				continue
 			}
-			now_ns := i64(intrinsics.unaligned_load((^i64le)(raw_data(req_buf))))
-			dsl_len := int(u32(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(req_buf), 8)))))
-			if 12 + dsl_len > body_len {
+			now_ns := i64(intrinsics.unaligned_load((^i64le)(mem.ptr_offset(raw_data(req_buf), off))))
+			dsl_len := int(u32(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(req_buf), off + 8)))))
+			if off + 12 + dsl_len > body_len {
 				if !send_error(client, "truncated DSL bytes") { return }
 				continue
 			}
-			dsl := string(req_buf[12 : 12+dsl_len])
+			dsl := string(req_buf[off+12 : off+12+dsl_len])
 
 			sync.rw_mutex_shared_lock(&srv.rw)
-			emsg, ok := kql.execute_dsl_wire(srv.sh, dsl, now_ns, &resp_buf)
+			emsg, ok := kql.execute_dsl_wire(srv.sh, dsl, now_ns, &resp_buf, context.allocator, vbucket_mask)
 			sync.rw_mutex_shared_unlock(&srv.rw)
 			if !ok {
 				if !send_error(client, emsg) { return }
@@ -326,7 +353,80 @@ handle_connection :: proc(t: ^thread.Thread) {
 				if !send_frame(client, .Query_Result, resp_buf[:]) { return }
 			}
 
-		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Error:
+		case .Vbucket_Counts:
+			sync.rw_mutex_shared_lock(&srv.rw)
+			counts := shard.shard_vbucket_counts(srv.sh)
+			sync.rw_mutex_shared_unlock(&srv.rw)
+
+			payload: [64]u64le
+			for i := 0; i < 64; i += 1 {
+				payload[i] = u64le(counts[i])
+			}
+			if !send_frame(client, .Vbucket_Counts_Ack, mem.ptr_to_bytes(&payload)) { return }
+
+		case .Export_Vbuckets:
+			if body_len < 8 {
+				if !send_error(client, "truncated EXPORT_VBUCKETS mask") { return }
+				continue
+			}
+			export_mask := u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
+
+			exp_batch := batch.batch_init(1024, 64 * 1024)
+			sync.rw_mutex_shared_lock(&srv.rw)
+			ok := shard.shard_export_vbuckets(srv.sh, export_mask, &exp_batch)
+			sync.rw_mutex_shared_unlock(&srv.rw)
+
+			if !ok {
+				batch.batch_destroy(&exp_batch)
+				if !send_error(client, "shard_export_vbuckets failed") { return }
+				continue
+			}
+
+			// Serialize directly into the exact INGEST_BATCH wire format so peer shards can ingest zero-copy!
+			clear(&resp_buf)
+			rc_buf: [4]u8
+			intrinsics.unaligned_store((^u32le)(raw_data(rc_buf[:])), u32le(exp_batch.count))
+			append(&resp_buf, ..rc_buf[:])
+			for i := 0; i < int(exp_batch.count); i += 1 {
+				payload := batch.batch_payload(&exp_batch, u32(i))
+				rh := shard.Wal_Row_Header {
+					timestamp_ns = i64le(exp_batch.timestamps_ns[i]),
+					shard_key    = u64le(exp_batch.shard_keys[i]),
+					kind         = u8(exp_batch.kinds[i]),
+					severity     = exp_batch.severities[i],
+					payload_len  = u32le(len(payload)),
+					trace_id     = exp_batch.trace_ids[i],
+					span_id      = exp_batch.span_ids[i],
+				}
+				old_len := len(resp_buf)
+				resize(&resp_buf, old_len + size_of(shard.Wal_Row_Header) + len(payload))
+				mem.copy(&resp_buf[old_len], &rh, size_of(shard.Wal_Row_Header))
+				if len(payload) > 0 {
+					mem.copy(&resp_buf[old_len + size_of(shard.Wal_Row_Header)], raw_data(payload), len(payload))
+				}
+			}
+			batch.batch_destroy(&exp_batch)
+			if !send_frame(client, .Export_Ack, resp_buf[:]) { return }
+
+		case .Prune_Vbuckets:
+			if body_len < 8 {
+				if !send_error(client, "truncated PRUNE_VBUCKETS keep_mask") { return }
+				continue
+			}
+			keep_mask := u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
+
+			sync.rw_mutex_lock(&srv.rw)
+			pruned, ok := shard.shard_prune_vbuckets(srv.sh, keep_mask)
+			sync.rw_mutex_unlock(&srv.rw)
+			if !ok {
+				if !send_error(client, "shard_prune_vbuckets failed") { return }
+			} else {
+				ack: [8]u8
+				intrinsics.unaligned_store((^u64le)(raw_data(ack[:])), u64le(pruned))
+				if !send_frame(client, .Prune_Ack, ack[:]) { return }
+			}
+
+		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Error:
 			if !send_error(client, "unexpected response opcode from client") { return }
 		}
 	}
