@@ -1,0 +1,31 @@
+@import 'tailwindcss';
+@import 'uplot/dist/uPlot.min.css';
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
+@import './tokens.css';
+@import './shell.css';
+@import './menu.css';
+@import './select.css';
+@import './tabs.css';
+@import './overlay.css';
+@import './explorer.css';
+@import './waterfall.css';
+@import './cluster.css';
+
+@source '../';
+
+body {
+    background: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+kbd,
+[data-mono] {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+}

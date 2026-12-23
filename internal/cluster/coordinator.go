@@ -448,8 +448,26 @@ func (c *Coordinator) scatterGather(fn func(*wire.ShardClient, uint64) (*wire.Pa
 	}
 
 	// Phase 2: One or more primary shards failed -> reassign their virtual buckets to healthy replicas!
+	// If every shard returned a server-side query error (e.g. KQL syntax error), surface it directly.
+	var firstErr error
+	allFailed := true
+	for i := 0; i < n; i++ {
+		if errs[i] != nil && firstErr == nil {
+			firstErr = errs[i]
+		}
+		if healthy[i] {
+			allFailed = false
+		}
+	}
+	if allFailed && firstErr != nil && strings.Contains(firstErr.Error(), "kiba server error:") {
+		return nil, firstErr
+	}
+
 	failoverMasks, ferr := c.ring.ReadMasks(healthy)
 	if ferr != nil {
+		if firstErr != nil {
+			return nil, fmt.Errorf("%w (shard error: %v)", ferr, firstErr)
+		}
 		return nil, ferr
 	}
 

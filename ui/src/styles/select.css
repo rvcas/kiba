@@ -1,0 +1,76 @@
+@layer components {
+    [data-component='select-trigger'] {
+        display: inline-flex;
+        align-items: center;
+        gap: calc(var(--spacing) * 2);
+        padding: calc(var(--spacing) * 1.5) calc(var(--spacing) * 3);
+        border: 1px solid var(--color-rule);
+        border-radius: calc(infinity * 1px);
+        background: var(--color-surface);
+        color: var(--color-ink);
+        font-family: var(--font-mono);
+        font-size: var(--text-xs);
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+            border-color 120ms ease-out,
+            background-color 120ms ease-out;
+
+        [data-slot='icon'] {
+            display: flex;
+            color: var(--color-ink-muted);
+        }
+
+        &:is(:hover, :focus-visible):not([data-disabled]) {
+            border-color: var(--color-rule-strong);
+            background: var(--color-surface-raised);
+        }
+
+        &:focus-visible {
+            outline: 2px solid var(--color-accent);
+            outline-offset: 2px;
+        }
+
+        &[data-popup-open] {
+            border-color: var(--color-accent);
+        }
+
+        &[data-disabled] {
+            opacity: 0.5;
+        }
+    }
+
+    [data-component='select-popup'] {
+        z-index: 60;
+        min-width: max(var(--anchor-width), 8.5rem);
+        padding: var(--spacing);
+        border: 1px solid var(--color-rule);
+        border-radius: var(--radius-lg);
+        background: var(--color-surface);
+        color: var(--color-ink);
+        box-shadow: var(--shadow-lift);
+        outline: none;
+    }
+
+    [data-component='select-item'] {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: calc(var(--spacing) * 3);
+        padding: calc(var(--spacing) * 1.5) calc(var(--spacing) * 2.5);
+        border-radius: var(--radius-sm);
+        font-family: var(--font-mono);
+        font-size: var(--text-xs);
+        cursor: default;
+        outline: none;
+
+        [data-slot='check'] {
+            display: flex;
+            color: var(--color-accent);
+        }
+
+        &[data-highlighted] {
+            background: var(--color-accent-soft);
+        }
+    }
+}

@@ -17,6 +17,11 @@
 # Go
 /coverage.out
 
+# UI (built into internal/ui/dist for //go:embed)
+/ui/node_modules/
+/internal/ui/dist/*
+!/internal/ui/dist/.gitkeep
+
 # Editors & OS
 .DS_Store
 .vscode/

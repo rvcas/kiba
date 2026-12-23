@@ -93,6 +93,47 @@ func (r *Registry) RecordQuery(queryType string, dur time.Duration, matched uint
 	r.granulesScanned.Add(uint64(stats.GranulesScanned))
 }
 
+// Snapshot holds an atomic point-in-time view of gateway counters for the embedded Web UI.
+type Snapshot struct {
+	IngestKiba        uint64  `json:"ingest_kiba"`
+	IngestOTLPLogs    uint64  `json:"ingest_otlp_logs"`
+	IngestOTLPTraces  uint64  `json:"ingest_otlp_traces"`
+	IngestOTLPMetrics uint64  `json:"ingest_otlp_metrics"`
+	QueriesDSL        uint64  `json:"queries_dsl"`
+	QueriesPlan       uint64  `json:"queries_plan"`
+	QueryErrors       uint64  `json:"query_errors"`
+	GranulesPruned    uint64  `json:"granules_pruned"`
+	GranulesScanned   uint64  `json:"granules_scanned"`
+	AvgQueryMS        float64 `json:"avg_query_ms"`
+}
+
+func (r *Registry) Snapshot() Snapshot {
+	if r == nil {
+		return Snapshot{}
+	}
+	dsl := r.queriesDSL.Load()
+	plan := r.queriesPlan.Load()
+	dslErr := r.queryDSLErrors.Load()
+	planErr := r.queryPlanErrors.Load()
+	okQueries := (dsl - dslErr) + (plan - planErr)
+	avgMS := 0.0
+	if okQueries > 0 {
+		avgMS = (float64(r.queryDurationNS.Load()) / 1e6) / float64(okQueries)
+	}
+	return Snapshot{
+		IngestKiba:        r.ingestKibaEvents.Load(),
+		IngestOTLPLogs:    r.ingestOTLPLogs.Load(),
+		IngestOTLPTraces:  r.ingestOTLPTraces.Load(),
+		IngestOTLPMetrics: r.ingestOTLPMetrics.Load(),
+		QueriesDSL:        dsl,
+		QueriesPlan:       plan,
+		QueryErrors:       dslErr + planErr,
+		GranulesPruned:    r.granulesPruned.Load(),
+		GranulesScanned:   r.granulesScanned.Load(),
+		AvgQueryMS:        avgMS,
+	}
+}
+
 func escapeLabel(v string) string {
 	v = strings.ReplaceAll(v, `\`, `\\`)
 	v = strings.ReplaceAll(v, `"`, `\"`)

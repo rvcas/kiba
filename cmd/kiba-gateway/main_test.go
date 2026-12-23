@@ -371,3 +371,62 @@ func TestGatewayOTLPProtobufAndMetricsEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayEmbeddedUIAndStatus(t *testing.T) {
+	coord, err := cluster.NewCoordinatorWithRF([]string{"127.0.0.1:1", "127.0.0.1:2"}, 2, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewCoordinatorWithRF: %v", err)
+	}
+	defer coord.Close()
+
+	reg := metrics.NewRegistry()
+	ts := httptest.NewServer(newHTTPHandlerWithOpts(coord, reg, true))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /, got %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("expected text/html on GET /, got %q", ct)
+	}
+	if !strings.Contains(strings.ToLower(string(body)), "kiba") {
+		t.Fatalf("expected Kiba UI HTML on GET /, got: %s", string(body))
+	}
+
+	sResp, err := http.Get(ts.URL + "/v1/ui/status")
+	if err != nil {
+		t.Fatalf("GET /v1/ui/status: %v", err)
+	}
+	defer sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /v1/ui/status, got %d", sResp.StatusCode)
+	}
+	var st struct {
+		Readonly          bool    `json:"readonly"`
+		ReplicationFactor int     `json:"replication_factor"`
+		Ring              [][]int `json:"ring"`
+	}
+	if err := json.NewDecoder(sResp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /v1/ui/status: %v", err)
+	}
+	if !st.Readonly {
+		t.Fatalf("expected readonly=true when uiReadonly enabled")
+	}
+	if st.ReplicationFactor != 2 {
+		t.Fatalf("expected replication_factor=2, got %d", st.ReplicationFactor)
+	}
+	if len(st.Ring) != 64 {
+		t.Fatalf("expected 64 vbuckets in ring, got %d", len(st.Ring))
+	}
+	for vb, owners := range st.Ring {
+		if len(owners) != 2 || owners[0] == owners[1] {
+			t.Fatalf("unexpected owners for vbucket %d: %v", vb, owners)
+		}
+	}
+}

@@ -1,0 +1,148 @@
+:root {
+    color-scheme: dark;
+
+    /* Cool obsidian-slate dark default (observability-first, never crushed black) */
+    --kiba-canvas: oklch(0.175 0.011 250);
+    --kiba-surface: oklch(0.22 0.013 250);
+    --kiba-surface-raised: oklch(0.26 0.015 250);
+    --kiba-ink: oklch(0.945 0.008 245);
+    --kiba-ink-muted: oklch(0.71 0.012 248);
+    --kiba-ink-faint: oklch(0.52 0.012 248);
+    --kiba-rule: oklch(0.305 0.014 250);
+    --kiba-rule-strong: oklch(0.42 0.016 250);
+
+    /* Signature Kiba accent: Signal Emerald / Jade (leaves amber & crimson strictly for warn/error) */
+    --kiba-accent: oklch(0.76 0.175 162);
+    --kiba-accent-ink: oklch(0.14 0.03 165);
+    --kiba-accent-soft: oklch(0.76 0.175 162 / 0.14);
+
+    /* Semantic telemetry colors */
+    --kiba-cyan: oklch(0.77 0.135 215);
+    --kiba-cyan-soft: oklch(0.77 0.135 215 / 0.15);
+    --kiba-amber: oklch(0.8 0.16 78);
+    --kiba-amber-soft: oklch(0.8 0.16 78 / 0.15);
+    --kiba-crimson: oklch(0.68 0.21 22);
+    --kiba-crimson-soft: oklch(0.68 0.21 22 / 0.17);
+    --kiba-violet: oklch(0.74 0.155 295);
+    --kiba-violet-soft: oklch(0.74 0.155 295 / 0.15);
+
+    /* Deterministic 8-service waterfall & series palette */
+    --kiba-svc-1: oklch(0.76 0.16 162);
+    --kiba-svc-2: oklch(0.75 0.14 220);
+    --kiba-svc-3: oklch(0.74 0.155 292);
+    --kiba-svc-4: oklch(0.79 0.145 85);
+    --kiba-svc-5: oklch(0.73 0.16 340);
+    --kiba-svc-6: oklch(0.76 0.14 190);
+    --kiba-svc-7: oklch(0.75 0.15 50);
+    --kiba-svc-8: oklch(0.74 0.13 260);
+
+    --kiba-lift: 0 2px 6px oklch(0 0 0 / 0.35), 0 14px 36px -8px oklch(0 0 0 / 0.55);
+    --kiba-backdrop: oklch(0.08 0.01 250 / 0.58);
+    --ease-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme='dark']) {
+        color-scheme: light;
+
+        --kiba-canvas: oklch(0.972 0.005 245);
+        --kiba-surface: oklch(1 0 0);
+        --kiba-surface-raised: oklch(0.955 0.006 245);
+        --kiba-ink: oklch(0.195 0.014 252);
+        --kiba-ink-muted: oklch(0.49 0.014 250);
+        --kiba-ink-faint: oklch(0.65 0.012 248);
+        --kiba-rule: oklch(0.875 0.008 248);
+        --kiba-rule-strong: oklch(0.72 0.012 250);
+
+        --kiba-accent: oklch(0.54 0.165 162);
+        --kiba-accent-ink: oklch(0.99 0.01 165);
+        --kiba-accent-soft: oklch(0.54 0.165 162 / 0.12);
+
+        --kiba-cyan: oklch(0.53 0.145 220);
+        --kiba-cyan-soft: oklch(0.53 0.145 220 / 0.12);
+        --kiba-amber: oklch(0.61 0.165 72);
+        --kiba-amber-soft: oklch(0.61 0.165 72 / 0.14);
+        --kiba-crimson: oklch(0.55 0.215 24);
+        --kiba-crimson-soft: oklch(0.55 0.215 24 / 0.13);
+        --kiba-violet: oklch(0.53 0.175 295);
+        --kiba-violet-soft: oklch(0.53 0.175 295 / 0.12);
+
+        --kiba-svc-1: oklch(0.54 0.16 162);
+        --kiba-svc-2: oklch(0.53 0.145 220);
+        --kiba-svc-3: oklch(0.54 0.165 292);
+        --kiba-svc-4: oklch(0.61 0.155 82);
+        --kiba-svc-5: oklch(0.55 0.17 340);
+        --kiba-svc-6: oklch(0.52 0.14 190);
+        --kiba-svc-7: oklch(0.59 0.16 48);
+        --kiba-svc-8: oklch(0.52 0.14 260);
+
+        --kiba-lift: 0 1px 3px oklch(0.2 0.01 250 / 0.08), 0 12px 30px -8px oklch(0.2 0.01 250 / 0.18);
+        --kiba-backdrop: oklch(0.15 0.01 250 / 0.34);
+    }
+}
+
+:root[data-theme='light'] {
+    color-scheme: light;
+
+    --kiba-canvas: oklch(0.972 0.005 245);
+    --kiba-surface: oklch(1 0 0);
+    --kiba-surface-raised: oklch(0.955 0.006 245);
+    --kiba-ink: oklch(0.195 0.014 252);
+    --kiba-ink-muted: oklch(0.49 0.014 250);
+    --kiba-ink-faint: oklch(0.65 0.012 248);
+    --kiba-rule: oklch(0.875 0.008 248);
+    --kiba-rule-strong: oklch(0.72 0.012 250);
+
+    --kiba-accent: oklch(0.54 0.165 162);
+    --kiba-accent-ink: oklch(0.99 0.01 165);
+    --kiba-accent-soft: oklch(0.54 0.165 162 / 0.12);
+
+    --kiba-cyan: oklch(0.53 0.145 220);
+    --kiba-cyan-soft: oklch(0.53 0.145 220 / 0.12);
+    --kiba-amber: oklch(0.61 0.165 72);
+    --kiba-amber-soft: oklch(0.61 0.165 72 / 0.14);
+    --kiba-crimson: oklch(0.55 0.215 24);
+    --kiba-crimson-soft: oklch(0.55 0.215 24 / 0.13);
+    --kiba-violet: oklch(0.53 0.175 295);
+    --kiba-violet-soft: oklch(0.53 0.175 295 / 0.12);
+
+    --kiba-svc-1: oklch(0.54 0.16 162);
+    --kiba-svc-2: oklch(0.53 0.145 220);
+    --kiba-svc-3: oklch(0.54 0.165 292);
+    --kiba-svc-4: oklch(0.61 0.155 82);
+    --kiba-svc-5: oklch(0.55 0.17 340);
+    --kiba-svc-6: oklch(0.52 0.14 190);
+    --kiba-svc-7: oklch(0.59 0.16 48);
+    --kiba-svc-8: oklch(0.52 0.14 260);
+
+    --kiba-lift: 0 1px 3px oklch(0.2 0.01 250 / 0.08), 0 12px 30px -8px oklch(0.2 0.01 250 / 0.18);
+    --kiba-backdrop: oklch(0.15 0.01 250 / 0.34);
+}
+
+@theme inline {
+    --color-*: initial;
+    --color-canvas: var(--kiba-canvas);
+    --color-surface: var(--kiba-surface);
+    --color-surface-raised: var(--kiba-surface-raised);
+    --color-ink: var(--kiba-ink);
+    --color-ink-muted: var(--kiba-ink-muted);
+    --color-ink-faint: var(--kiba-ink-faint);
+    --color-rule: var(--kiba-rule);
+    --color-rule-strong: var(--kiba-rule-strong);
+    --color-accent: var(--kiba-accent);
+    --color-accent-ink: var(--kiba-accent-ink);
+    --color-accent-soft: var(--kiba-accent-soft);
+    --color-cyan: var(--kiba-cyan);
+    --color-cyan-soft: var(--kiba-cyan-soft);
+    --color-amber: var(--kiba-amber);
+    --color-amber-soft: var(--kiba-amber-soft);
+    --color-crimson: var(--kiba-crimson);
+    --color-crimson-soft: var(--kiba-crimson-soft);
+    --color-violet: var(--kiba-violet);
+    --color-violet-soft: var(--kiba-violet-soft);
+
+    --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+    --font-mono: 'Geist Mono Variable', ui-monospace, monospace;
+
+    --shadow-lift: var(--kiba-lift);
+}

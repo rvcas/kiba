@@ -20,6 +20,8 @@ import (
 	"github.com/rvcas/kiba/internal/cluster"
 	"github.com/rvcas/kiba/internal/metrics"
 	"github.com/rvcas/kiba/internal/otlp"
+	"github.com/rvcas/kiba/internal/shard"
+	"github.com/rvcas/kiba/internal/ui"
 	"github.com/rvcas/kiba/internal/wire"
 )
 
@@ -111,6 +113,10 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func newHTTPHandler(coord *cluster.Coordinator, reg *metrics.Registry) http.Handler {
+	return newHTTPHandlerWithOpts(coord, reg, false)
+}
+
+func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, uiReadonly bool) http.Handler {
 	if reg == nil {
 		reg = metrics.NewRegistry()
 	}
@@ -358,6 +364,46 @@ func newHTTPHandler(coord *cluster.Coordinator, reg *metrics.Registry) http.Hand
 		writeJSON(w, http.StatusOK, res)
 	})
 
+	// GET /v1/ui/status returns live shard health, 64-vbucket placement ring, gateway counters, and UI read-only mode.
+	mux.HandleFunc("GET /v1/ui/status", func(w http.ResponseWriter, _ *http.Request) {
+		shards := coord.Health()
+		healthy := make([]bool, len(shards))
+		allHealthy := true
+		for i, s := range shards {
+			healthy[i] = s.Healthy
+			if !s.Healthy {
+				allHealthy = false
+			}
+		}
+		_, quorumOK := coord.Ring().ReadMasks(healthy)
+		status := "ok"
+		if !allHealthy {
+			if quorumOK == nil {
+				status = "degraded_ha"
+			} else {
+				status = "degraded"
+			}
+		}
+		ring := make([][]int, shard.NumVBuckets)
+		for vb := 0; vb < shard.NumVBuckets; vb++ {
+			reps := coord.Ring().Replicas(uint8(vb))
+			cp := make([]int, len(reps))
+			copy(cp, reps)
+			ring[vb] = cp
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":             status,
+			"readonly":           uiReadonly,
+			"replication_factor": coord.ReplicationFactor(),
+			"shards":             shards,
+			"ring":               ring,
+			"metrics":            reg.Snapshot(),
+		})
+	})
+
+	// Embedded Vite+ React observability workbench served at GET / (zero external runtime deps).
+	mux.Handle("GET /", ui.Handler())
+
 	return mux
 }
 
@@ -366,6 +412,7 @@ func main() {
 	shardsFlag := flag.String("shards", "127.0.0.1:9100", "Comma-separated Odin shard host:port addresses")
 	rf := flag.Int("rf", 1, "Replication factor per virtual bucket (1..N)")
 	timeout := flag.Duration("timeout", 15*time.Second, "Per-shard RPC timeout")
+	uiReadonly := flag.Bool("ui-readonly", false, "Hide destructive admin actions (Flush/Compact/Rebalance/Seed) in the embedded Web UI")
 	flag.Parse()
 
 	var shardAddrs []string
@@ -384,7 +431,7 @@ func main() {
 	reg := metrics.NewRegistry()
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newHTTPHandler(coord, reg),
+		Handler:           newHTTPHandlerWithOpts(coord, reg, *uiReadonly),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -392,7 +439,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d", *addr, shardAddrs, coord.ReplicationFactor())
+		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d ui-readonly=%v", *addr, shardAddrs, coord.ReplicationFactor(), *uiReadonly)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}

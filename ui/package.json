@@ -1,0 +1,38 @@
+{
+    "name": "kiba-ui",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "dev": "vp dev",
+        "build": "vp build",
+        "preview": "vp preview",
+        "check": "vp check",
+        "check:fix": "vp check --fix",
+        "test": "vp test --run"
+    },
+    "dependencies": {
+        "@base-ui/react": "^1.10.0",
+        "@codemirror/language": "^6.13.1",
+        "@codemirror/state": "^6.7.6",
+        "@codemirror/view": "^6.44.4",
+        "@fontsource-variable/geist": "^5.3.1",
+        "@fontsource-variable/geist-mono": "^5.3.1",
+        "@lezer/highlight": "^1.2.5",
+        "lucide-react": "^1.96.0",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+        "uplot": "^1.6.32"
+    },
+    "devDependencies": {
+        "@tailwindcss/vite": "^4.3.5",
+        "@types/node": "^22.13.5",
+        "@types/react": "^19.3.4",
+        "@types/react-dom": "^19.3.0",
+        "@vitejs/plugin-react": "^6.4.0",
+        "tailwindcss": "^4.3.5",
+        "typescript": "^5.9.3",
+        "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001",
+        "vite-plus": "1.11.1"
+    },
+    "packageManager": "pnpm@12.21.0"
+}

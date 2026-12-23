@@ -1,0 +1,5 @@
+minimumReleaseAgeExclude:
+    - lucide-react@1.96.0
+overrides:
+    'vite@*': 'npm:@voidzero-dev/vite-plus-core@8.4.4001'
+    'vitest@*': '5.1.2'

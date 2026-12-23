@@ -27,15 +27,31 @@ build-engine-release:
     mkdir -p {{bin_dir}}
     odin build {{engine_src}} -out:{{engine_bin}} -o:speed -no-bounds-check -microarch:native
 
-# Build the Go services gateway (dev)
-build-gateway:
+# Build the Go services gateway with embedded Web UI (dev)
+build-gateway: ui-build
     mkdir -p {{bin_dir}}
     go build -o {{gateway_bin}} ./cmd/kiba-gateway
 
-# Build the Go services gateway (optimized, stripped)
-build-gateway-release:
+# Build the Go services gateway with embedded Web UI (optimized, stripped)
+build-gateway-release: ui-build
     mkdir -p {{bin_dir}}
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o {{gateway_bin}} ./cmd/kiba-gateway
+
+# Install Vite+ Web UI dependencies via pnpm
+ui-install:
+    cd ui && pnpm install --frozen-lockfile
+
+# Run the Vite+ Web UI dev server (proxies /v1/*, /healthz, /metrics to localhost:8080)
+ui-dev:
+    cd ui && pnpm run dev
+
+# Format, lint, and type-check the Vite+ Web UI (Oxlint + Oxfmt + tsrs)
+ui-check:
+    cd ui && pnpm run check
+
+# Build the Vite+ Web UI into internal/ui/dist for //go:embed
+ui-build:
+    cd ui && pnpm run build
 
 # Build the zero-dependency Go Kubernetes operator (dev)
 build-operator:
@@ -70,11 +86,12 @@ test-cluster: build-engine
 test-k8s:
     ./deploy/scripts/e2e-kind.sh
 
-# Type-check Odin and vet Go without emitting binaries
+# Type-check Odin, vet Go, and run Vite+ UI checks without emitting binaries
 check:
     odin check {{engine_src}} -vet
     go vet ./...
     cd deploy/operator && go vet ./...
+    cd ui && pnpm run check
 
 # Run the Odin engine binary
 run-engine *args: build-engine

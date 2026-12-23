@@ -150,6 +150,11 @@ echo "--> Verifying GET /healthz reports 2 healthy Odin shards over headless Cor
 health=$(curl -fsS "http://127.0.0.1:${LOCAL_PORT}/healthz")
 echo "$health" | jq -e '.status == "ok" and (.shards | length) == 2 and ([.shards[].healthy] | all)' >/dev/null
 
+echo "--> Verifying embedded Web UI (GET /) and 64-vbucket ring API (GET /v1/ui/status)..."
+curl -fsS "http://127.0.0.1:${LOCAL_PORT}/" | grep -q '<div id="root"></div>'
+uistatus=$(curl -fsS "http://127.0.0.1:${LOCAL_PORT}/v1/ui/status")
+echo "$uistatus" | jq -e '.status == "ok" and .replication_factor == 2 and (.ring | length) == 64' >/dev/null
+
 echo "--> Ingesting OTLP/HTTP JSON logs (/v1/logs) and traces (/v1/traces)..."
 curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/logs" \
   -H "Content-Type: application/json" \
