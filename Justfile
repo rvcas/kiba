@@ -60,6 +60,10 @@ run-engine *args: build-engine
 run-gateway *args: build-gateway
     ./{{gateway_bin}} {{args}}
 
+# Run the release-optimized .kseg v1 benchmark (default: 1,000,000 rows)
+bench rows="1000000": build-engine-release
+    ./{{engine_bin}} bench {{rows}}
+
 # Remove build artifacts
 clean:
     rm -rf {{bin_dir}}

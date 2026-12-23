@@ -1,14 +1,33 @@
 package main
 
 import "core:fmt"
+import "core:os"
+import "core:strconv"
 import "batch"
+import "bench"
 import "query"
 import "storage"
 
 main :: proc() {
+	if len(os.args) >= 2 && os.args[1] == "bench" {
+		rows := u32(1_000_000)
+		if len(os.args) >= 3 {
+			if parsed, ok := strconv.parse_u64(os.args[2]); ok && parsed > 0 {
+				rows = u32(parsed)
+			}
+		}
+		bench.run_kseg_benchmark(rows)
+		return
+	}
+
 	ev_batch := batch.batch_init(1024)
 	defer batch.batch_destroy(&ev_batch)
 
+	pb := batch.payload_builder_init()
+	defer batch.payload_builder_destroy(&pb)
+
+	batch.payload_put_str(&pb, "service", "checkout")
+	batch.payload_put_i64(&pb, "latency_ms", 342)
 	_ = batch.batch_append(
 		&ev_batch,
 		batch.Event_Envelope{
@@ -17,9 +36,12 @@ main :: proc() {
 			kind         = .Log,
 			severity     = 17, // WARN
 		},
-		transmute([]u8)string(`{"service":"checkout","msg":"slow query","latency_ms":342}`),
+		batch.payload_builder_bytes(&pb),
 	)
 
+	batch.payload_builder_reset(&pb)
+	batch.payload_put_str(&pb, "service", "payments")
+	batch.payload_put_i64(&pb, "latency_ms", 510)
 	_ = batch.batch_append(
 		&ev_batch,
 		batch.Event_Envelope{
@@ -28,27 +50,34 @@ main :: proc() {
 			kind         = .Span,
 			severity     = 21, // ERROR
 		},
-		transmute([]u8)string(`{"service":"payments","http.status":502}`),
+		batch.payload_builder_bytes(&pb),
 	)
 
-	sv := query.selection_init(ev_batch.capacity)
-	defer query.selection_destroy(&sv)
+	kseg_buf, wstats := storage.segment_encode_batch(&ev_batch, storage.write_options_default())
+	defer delete(kseg_buf)
 
-	matched := query.filter_time_and_severity(
-		&ev_batch,
-		1_700_000_000_000_000_000,
-		1_700_000_002_000_000_000,
-		17,
-		&sv,
+	reader, open_ok := storage.segment_open(kseg_buf[:], true)
+	scratch := storage.scan_scratch_init(int(reader.header.granule_rows))
+	defer storage.scan_scratch_destroy(&scratch)
+
+	qstats := query.scan_segment(
+		&reader,
+		query.Segment_Filter{
+			has_min_severity  = true,
+			min_severity      = 17,
+			has_i64_gt        = true,
+			i64_col           = "latency_ms",
+			i64_min_exclusive = 250,
+		},
+		&scratch,
 	)
-
-	header := storage.segment_header_make(u64(ev_batch.count), ev_batch.min_ts_ns, ev_batch.max_ts_ns)
 
 	fmt.printfln(
-		"kiba-engine ready | rows=%d matched=%d header_bytes=%d valid=%v",
-		ev_batch.count,
-		matched,
-		size_of(storage.Segment_Header),
-		storage.segment_header_valid(header),
+		"kiba-engine ready | rows=%d matched=%d promoted_cols=%d kseg_bytes=%d valid=%v",
+		wstats.row_count,
+		qstats.rows_matched,
+		wstats.promoted_col_count,
+		wstats.segment_bytes,
+		open_ok,
 	)
 }

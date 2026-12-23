@@ -1,0 +1,339 @@
+package storage
+
+import "core:slice"
+import "../batch"
+
+// Segment_Reader provides zero-copy, allocation-free read access over a raw .kseg v1 byte slice
+// (whether mmap'd or loaded into memory).
+Segment_Reader :: struct {
+	raw:            []u8,
+	header:         Segment_Header,
+	dir:            Envelope_Directory,
+
+	granules:       []Granule_Meta,
+	trace_blooms:   []Bloom_Block,
+	shard_keys:     []u64,
+	kinds:          []u8,
+	severities:     []u8,
+	trace_ids:      [][16]u8,
+	span_ids:       [][8]u8,
+
+	sparse_offsets: []u32,
+	sparse_data:    []u8,
+
+	col_descs:      []Promoted_Col_Desc,
+	key_names:      []u8,
+}
+
+// Scan_Scratch holds reusable per-granule decode buffers so scans execute with zero heap allocations.
+Scan_Scratch :: struct {
+	ts_buf:       []i64,
+	i64_buf:      []i64,
+	u64_tmp:      []u64,
+	dict_ids_buf: []u32,
+	sel_buf:      []u32,
+}
+
+scan_scratch_init :: proc(max_granule_rows := int(DEFAULT_GRANULE_ROWS), allocator := context.allocator) -> Scan_Scratch {
+	n := max(1, max_granule_rows)
+	return Scan_Scratch {
+		ts_buf       = make([]i64, n, allocator),
+		i64_buf      = make([]i64, n, allocator),
+		u64_tmp      = make([]u64, n, allocator),
+		dict_ids_buf = make([]u32, n, allocator),
+		sel_buf      = make([]u32, n, allocator),
+	}
+}
+
+scan_scratch_destroy :: proc(s: ^Scan_Scratch, allocator := context.allocator) {
+	delete(s.ts_buf, allocator)
+	delete(s.i64_buf, allocator)
+	delete(s.u64_tmp, allocator)
+	delete(s.dict_ids_buf, allocator)
+	delete(s.sel_buf, allocator)
+	s^ = {}
+}
+
+@(private)
+slice_view :: proc(raw: []u8, offset: u64, count: int, $T: typeid) -> (res: []T, ok: bool) {
+	if count == 0 {
+		return nil, true
+	}
+	byte_len := u64(count) * u64(size_of(T))
+	if offset > u64(len(raw)) || byte_len > u64(len(raw))-offset {
+		return nil, false
+	}
+	bytes := raw[offset : offset+byte_len]
+	return slice.reinterpret([]T, bytes), true
+}
+
+// segment_open validates a .kseg v1 byte buffer and initializes zero-copy typed views over all sections.
+segment_open :: proc(raw: []u8, verify_checksum := true) -> (r: Segment_Reader, ok: bool) {
+	if len(raw) < size_of(Segment_Header) {
+		return {}, false
+	}
+
+	hdr := (^Segment_Header)(raw_data(raw))^
+	if !segment_header_valid(hdr) {
+		return {}, false
+	}
+	if verify_checksum {
+		if hash64_bytes(raw[size_of(Segment_Header):]) != hdr.checksum {
+			return {}, false
+		}
+	}
+
+	if hdr.directory_offset > u64(len(raw)) || u64(size_of(Envelope_Directory)) > u64(len(raw))-hdr.directory_offset {
+		return {}, false
+	}
+	dir := (^Envelope_Directory)(&raw[hdr.directory_offset])^
+
+	n := int(hdr.row_count)
+	gc := int(hdr.granule_count)
+	pc := int(hdr.promoted_col_count)
+
+	r.raw = raw
+	r.header = hdr
+	r.dir = dir
+
+	if n == 0 {
+		return r, true
+	}
+
+	r.granules, ok = slice_view(raw, dir.granule_meta_offset, gc, Granule_Meta)
+	if !ok {
+		return {}, false
+	}
+
+	if dir.trace_bloom_blocks_per_gran > 0 {
+		r.trace_blooms, ok = slice_view(raw, dir.trace_bloom_offset, gc * int(dir.trace_bloom_blocks_per_gran), Bloom_Block)
+		if !ok {
+			return {}, false
+		}
+	}
+
+	r.shard_keys, ok = slice_view(raw, dir.shard_keys_offset, n, u64)
+	if !ok {
+		return {}, false
+	}
+	r.kinds, ok = slice_view(raw, dir.kinds_offset, n, u8)
+	if !ok {
+		return {}, false
+	}
+	r.severities, ok = slice_view(raw, dir.severities_offset, n, u8)
+	if !ok {
+		return {}, false
+	}
+	r.trace_ids, ok = slice_view(raw, dir.trace_ids_offset, n, [16]u8)
+	if !ok {
+		return {}, false
+	}
+	r.span_ids, ok = slice_view(raw, dir.span_ids_offset, n, [8]u8)
+	if !ok {
+		return {}, false
+	}
+
+	r.sparse_offsets, ok = slice_view(raw, dir.sparse_offsets_offset, n + 1, u32)
+	if !ok {
+		return {}, false
+	}
+	r.sparse_data, ok = slice_view(raw, dir.sparse_data_offset, int(dir.sparse_data_len), u8)
+	if !ok {
+		return {}, false
+	}
+
+	r.col_descs, ok = slice_view(raw, dir.col_descs_offset, pc, Promoted_Col_Desc)
+	if !ok {
+		return {}, false
+	}
+	r.key_names, ok = slice_view(raw, dir.key_names_offset, int(dir.key_names_len), u8)
+	if !ok {
+		return {}, false
+	}
+
+	return r, true
+}
+
+segment_col_name :: proc(r: ^Segment_Reader, col_idx: int) -> string {
+	desc := r.col_descs[col_idx]
+	start := int(desc.name_offset)
+	end := start + int(desc.name_len)
+	return string(r.key_names[start:end])
+}
+
+segment_find_col :: proc(r: ^Segment_Reader, name: string) -> (col_idx: int, ok: bool) {
+	for i := 0; i < len(r.col_descs); i += 1 {
+		if segment_col_name(r, i) == name {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+segment_col_presence :: proc(r: ^Segment_Reader, col_idx: int) -> ([]u64, bool) {
+	desc := r.col_descs[col_idx]
+	return slice_view(r.raw, desc.presence_offset, bitset_words(int(r.header.row_count)), u64)
+}
+
+segment_col_i64_zones :: proc(r: ^Segment_Reader, col_idx: int) -> ([]I64_Zone_Map, bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .Int64 {
+		return nil, false
+	}
+	return slice_view(r.raw, desc.granule_index_offset, int(r.header.granule_count), I64_Zone_Map)
+}
+
+segment_col_i64_blocks :: proc(r: ^Segment_Reader, col_idx: int) -> ([]Block_Ref, bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .Int64 {
+		return nil, false
+	}
+	return slice_view(r.raw, desc.block_index_offset, int(r.header.granule_count), Block_Ref)
+}
+
+segment_col_f64_zones :: proc(r: ^Segment_Reader, col_idx: int) -> ([]F64_Zone_Map, bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .Float64 {
+		return nil, false
+	}
+	return slice_view(r.raw, desc.granule_index_offset, int(r.header.granule_count), F64_Zone_Map)
+}
+
+segment_col_f64_values :: proc(r: ^Segment_Reader, col_idx: int) -> ([]f64, bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .Float64 {
+		return nil, false
+	}
+	return slice_view(r.raw, desc.data_offset, int(r.header.row_count), f64)
+}
+
+segment_col_bool_bits :: proc(r: ^Segment_Reader, col_idx: int) -> ([]u64, bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .Bool {
+		return nil, false
+	}
+	return slice_view(r.raw, desc.data_offset, bitset_words(int(r.header.row_count)), u64)
+}
+
+segment_col_str_blooms :: proc(r: ^Segment_Reader, col_idx: int) -> ([]Bloom_Block, bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .String {
+		return nil, false
+	}
+	return slice_view(
+		r.raw,
+		desc.granule_index_offset,
+		int(r.header.granule_count) * int(desc.bloom_blocks_per_gran),
+		Bloom_Block,
+	)
+}
+
+segment_col_str_blocks :: proc(r: ^Segment_Reader, col_idx: int) -> ([]Block_Ref, bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .String {
+		return nil, false
+	}
+	return slice_view(r.raw, desc.block_index_offset, int(r.header.granule_count), Block_Ref)
+}
+
+segment_col_str_dict :: proc(r: ^Segment_Reader, col_idx: int) -> (offsets: []u32, bytes: []u8, ok: bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .String {
+		return nil, nil, false
+	}
+	offsets, ok = slice_view(r.raw, desc.data_offset, int(desc.dict_count) + 1, u32)
+	if !ok {
+		return nil, nil, false
+	}
+	bytes, ok = slice_view(r.raw, desc.aux_offset, int(desc.aux_len), u8)
+	return offsets, bytes, ok
+}
+
+segment_col_str_dict_value :: proc(offsets: []u32, bytes: []u8, dict_id: u32) -> string {
+	start := int(offsets[dict_id])
+	end := int(offsets[dict_id+1])
+	return string(bytes[start:end])
+}
+
+// segment_col_str_dict_lookup resolves a string literal to its dense u32 dictionary ID once per segment.
+segment_col_str_dict_lookup :: proc(r: ^Segment_Reader, col_idx: int, target: string) -> (dict_id: u32, ok: bool) {
+	offsets, bytes, dok := segment_col_str_dict(r, col_idx)
+	if !dok {
+		return 0, false
+	}
+	count := len(offsets) - 1
+	tlen := u32(len(target))
+	for i := 0; i < count; i += 1 {
+		s0 := offsets[i]
+		s1 := offsets[i+1]
+		if s1 - s0 == tlen && string(bytes[s0:s1]) == target {
+			return u32(i), true
+		}
+	}
+	return 0, false
+}
+
+segment_row_sparse_payload :: #force_inline proc(r: ^Segment_Reader, row_idx: u32) -> []u8 {
+	s0 := int(r.sparse_offsets[row_idx])
+	s1 := int(r.sparse_offsets[row_idx+1])
+	return r.sparse_data[s0:s1]
+}
+
+segment_granule_trace_bloom :: #force_inline proc(r: ^Segment_Reader, gran_idx: int) -> []Bloom_Block {
+	bpg := int(r.dir.trace_bloom_blocks_per_gran)
+	if bpg == 0 {
+		return nil
+	}
+	b0 := gran_idx * bpg
+	return r.trace_blooms[b0 : b0+bpg]
+}
+
+// segment_decode_ts_granule unpacks a granule's delta+bitpacked timestamps into scratch.ts_buf[:rc].
+segment_decode_ts_granule :: proc(r: ^Segment_Reader, gran_idx: int, scratch: ^Scan_Scratch) -> ([]i64, bool) {
+	gm := r.granules[gran_idx]
+	rc := int(gm.row_count)
+	blk := r.raw[gm.ts_block_offset : gm.ts_block_offset+u64(gm.ts_block_len)]
+	if !ts_granule_decode(blk, scratch.ts_buf[:rc], scratch.u64_tmp[:rc]) {
+		return nil, false
+	}
+	return scratch.ts_buf[:rc], true
+}
+
+// segment_decode_i64_granule unpacks a promoted Int64 column granule into scratch.i64_buf[:rc].
+segment_decode_i64_granule :: proc(
+	r: ^Segment_Reader,
+	col_idx: int,
+	gran_idx: int,
+	scratch: ^Scan_Scratch,
+) -> ([]i64, bool) {
+	blocks, ok := segment_col_i64_blocks(r, col_idx)
+	if !ok {
+		return nil, false
+	}
+	rc := int(r.granules[gran_idx].row_count)
+	bref := blocks[gran_idx]
+	blk := r.raw[bref.offset : bref.offset+u64(bref.len)]
+	if !for_i64_granule_decode(blk, scratch.i64_buf[:rc], scratch.u64_tmp[:rc]) {
+		return nil, false
+	}
+	return scratch.i64_buf[:rc], true
+}
+
+// segment_decode_str_ids_granule unpacks a promoted String column's bitpacked dict IDs into scratch.dict_ids_buf[:rc].
+segment_decode_str_ids_granule :: proc(
+	r: ^Segment_Reader,
+	col_idx: int,
+	gran_idx: int,
+	scratch: ^Scan_Scratch,
+) -> ([]u32, bool) {
+	blocks, ok := segment_col_str_blocks(r, col_idx)
+	if !ok {
+		return nil, false
+	}
+	desc := r.col_descs[col_idx]
+	rc := int(r.granules[gran_idx].row_count)
+	bref := blocks[gran_idx]
+	blk := r.raw[bref.offset : bref.offset+u64(bref.len)]
+	bitpack_u32_decode(blk, desc.dict_bit_width, scratch.dict_ids_buf[:rc])
+	return scratch.dict_ids_buf[:rc], true
+}

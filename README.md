@@ -19,9 +19,10 @@ Kiba is a purpose-built analytical database for high-cardinality, high-throughpu
 kiba/
 ├── src/             # Core OLAP storage & query engine in Odin (zero external deps)
 │   ├── main.odin
-│   ├── batch/       # SoA Event_Batch & in-memory write buffers
-│   ├── storage/     # Native Kiba Segment (.kseg) format & zone maps
-│   └── query/       # Vectorized filter & aggregation primitives
+│   ├── batch/       # SoA Event_Batch & zero-alloc binary KV payload codec
+│   ├── storage/     # .kseg v1 format, bitpacking codecs, SBBF bloom, dynamic shredder & zero-copy reader
+│   ├── query/       # Granule-pruning vectorized scanner & dict-indexed group-by
+│   └── bench/       # 1M-row observability ingest, flush & query benchmark harness
 ├── cmd/             # Go service entrypoints (kiba-gateway)
 ├── internal/        # Go services internals (consistent shard routing)
 ├── deploy/
@@ -47,6 +48,9 @@ just build
 
 # Run all Odin and Go tests
 just test
+
+# Run the release-optimized 1M-row .kseg v1 benchmark
+just bench
 
 # Run the Odin engine smoke entrypoint
 just run-engine

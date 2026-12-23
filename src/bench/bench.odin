@@ -1,0 +1,269 @@
+package bench
+
+import "core:fmt"
+import "core:time"
+import "../batch"
+import "../query"
+import "../storage"
+
+@(private)
+Rng :: struct {
+	state: u64,
+}
+
+@(private)
+rng_next :: #force_inline proc(r: ^Rng) -> u64 {
+	x := r.state
+	x ~= x >> 12
+	x ~= x << 25
+	x ~= x >> 27
+	r.state = x
+	return x * 2685821657736338717
+}
+
+@(private)
+SERVICES := [?]string{"checkout", "payments", "auth", "search", "inventory", "gateway", "billing", "notify"}
+@(private)
+REGIONS := [?]string{"us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"}
+@(private)
+ENVS := [?]string{"prod", "prod", "prod", "staging"}
+@(private)
+ROUTES := [?]string{"/v1/checkout", "/v1/pay", "/v1/login", "/v1/search", "/v1/items", "/v1/health", "/v1/invoices", "/v1/events"}
+@(private)
+STATUSES := [?]i64{200, 200, 200, 200, 200, 201, 204, 400, 404, 429, 500, 502, 503}
+
+// run_kseg_benchmark generates a realistic observability workload of `row_count` events and benchmarks
+// SoA ingest, dynamic shredding + .kseg v1 encoding, compression ratio, and granule-pruned queries.
+run_kseg_benchmark :: proc(row_count: u32 = 1_000_000) {
+	n := int(row_count)
+	fmt.printfln("=== Kiba .kseg v1 Benchmark (%d observability events) ===", n)
+
+	// Pre-build 64 realistic host names without per-row allocations.
+	hosts: [64]string
+	for i := 0; i < 64; i += 1 {
+		hosts[i] = fmt.aprintf("prod-node-%03d", i + 1)
+	}
+	defer {
+		for h in hosts {
+			delete(h)
+		}
+	}
+
+	ev_batch := batch.batch_init(row_count, n * 128)
+	defer batch.batch_destroy(&ev_batch)
+
+	pb := batch.payload_builder_init(256)
+	defer batch.payload_builder_destroy(&pb)
+
+	rng := Rng{state = 0x2026_4b49_4241_0001}
+	base_ts: i64 = 1_735_000_000_000_000_000
+	cur_ts := base_ts
+
+	needle_row := n * 7 / 10
+	needle_trace: [16]u8
+
+	// 1. Benchmark SoA Ingest + Flat Binary KV Payload Encoding.
+	t_ingest := time.tick_now()
+	for i := 0; i < n; i += 1 {
+		r1 := rng_next(&rng)
+		r2 := rng_next(&rng)
+
+		// Monotonic ~500us average inter-arrival jitter.
+		cur_ts += i64(100_000 + (r1 & 0xFFFFF))
+
+		svc := SERVICES[r1 & 7]
+		reg := REGIONS[(r1 >> 3) & 3]
+		env := ENVS[(r1 >> 5) & 3]
+		host := hosts[(r1 >> 7) & 63]
+		route := ROUTES[(r1 >> 13) & 7]
+		status := STATUSES[int((r1 >> 16) % u64(len(STATUSES)))]
+
+		// Skewed realistic latency: ~94% fast (5..68ms), ~6% slow tail (260..1280ms).
+		lat_ms: i64
+		sev: u8
+		if (r2 & 15) == 0 {
+			lat_ms = i64(260 + (r2 >> 4) & 1023)
+			sev = 21 if status >= 500 else 17
+		} else {
+			lat_ms = i64(5 + ((r2 >> 4) & 63))
+			sev = 9
+		}
+
+		bytes_out := i64(128 + ((r2 >> 16) & 16383))
+		cpu_pct := f64(15 + ((r2 >> 30) & 75)) + 0.25
+		is_canary := (r2 & 63) == 0
+
+		tid: [16]u8
+		tid_words := [2]u64{r1 ~ 0xA5A5_5A5A_1234_5678, r2 ~ u64(i + 1)}
+		tid = transmute([16]u8)tid_words
+		if i == needle_row {
+			needle_trace = tid
+		}
+
+		sid := transmute([8]u8)(r1 ~ (r2 >> 1))
+
+		batch.payload_builder_reset(&pb)
+		batch.payload_put_str(&pb, "service", svc)
+		batch.payload_put_str(&pb, "region", reg)
+		batch.payload_put_str(&pb, "env", env)
+		batch.payload_put_str(&pb, "host", host)
+		batch.payload_put_str(&pb, "http.route", route)
+		batch.payload_put_i64(&pb, "http.status", status)
+		batch.payload_put_i64(&pb, "latency_ms", lat_ms)
+		batch.payload_put_i64(&pb, "bytes_out", bytes_out)
+		batch.payload_put_f64(&pb, "cpu_pct", cpu_pct)
+		batch.payload_put_bool(&pb, "is_canary", is_canary)
+
+		// ~3% of rows carry rare schema-less attributes that stay in the sparse tail.
+		if (r2 & 31) == 7 {
+			batch.payload_put_str(&pb, "retry_reason", "upstream_timeout")
+			batch.payload_put_i64(&pb, "retry_attempt", i64(1 + (r1 & 3)))
+		}
+
+		_ = batch.batch_append(
+			&ev_batch,
+			batch.Event_Envelope{
+				timestamp_ns = cur_ts,
+				shard_key    = r1 & 0xFFFF,
+				kind         = .Span if (r1 & 1) == 0 else .Log,
+				severity     = sev,
+				trace_id     = tid,
+				span_id      = sid,
+			},
+			batch.payload_builder_bytes(&pb),
+		)
+	}
+	d_ingest := time.tick_since(t_ingest)
+	ingest_sec := time.duration_seconds(d_ingest)
+	raw_total_bytes := u64(n) * u64(size_of(batch.Event_Envelope)) + u64(len(ev_batch.payload_arena))
+
+	fmt.printfln(
+		"1. Ingest (SoA + KV):     %7.2f ms | %6.2f M rows/s | %7.1f MB/s (raw %.2f MB)",
+		ingest_sec * 1000.0,
+		f64(n) / ingest_sec / 1e6,
+		f64(raw_total_bytes) / ingest_sec / (1024 * 1024),
+		f64(raw_total_bytes) / (1024 * 1024),
+	)
+
+	// 2. Benchmark Dynamic Shredder + .kseg v1 Encoding.
+	t_flush := time.tick_now()
+	kseg_buf, wstats := storage.segment_encode_batch(&ev_batch, storage.write_options_default())
+	d_flush := time.tick_since(t_flush)
+	defer delete(kseg_buf)
+
+	flush_sec := time.duration_seconds(d_flush)
+	comp_ratio := f64(raw_total_bytes) / f64(wstats.segment_bytes)
+
+	fmt.printfln(
+		"2. Shred + .kseg flush:   %7.2f ms | %6.2f M rows/s | %7.1f MB/s",
+		flush_sec * 1000.0,
+		f64(n) / flush_sec / 1e6,
+		f64(raw_total_bytes) / flush_sec / (1024 * 1024),
+	)
+	fmt.printfln(
+		"   Storage stats:         raw=%.2f MB -> kseg=%.2f MB (%.2fx smaller) | granules=%d | promoted_cols=%d | sparse_tail=%.2f MB",
+		f64(raw_total_bytes) / (1024 * 1024),
+		f64(wstats.segment_bytes) / (1024 * 1024),
+		comp_ratio,
+		wstats.granule_count,
+		wstats.promoted_col_count,
+		f64(wstats.sparse_tail_bytes) / (1024 * 1024),
+	)
+
+	// 3. Benchmark Zero-Copy Segment Open.
+	t_open := time.tick_now()
+	reader, ok := storage.segment_open(kseg_buf[:], false)
+	d_open := time.tick_since(t_open)
+	assert(ok, "segment_open failed")
+	fmt.printfln(
+		"3. Open .kseg (0-copy):   %7.3f ms (no-checksum) | header=%d B",
+		time.duration_seconds(d_open) * 1000.0,
+		size_of(storage.Segment_Header),
+	)
+
+	scratch := storage.scan_scratch_init(int(reader.header.granule_rows))
+	defer storage.scan_scratch_destroy(&scratch)
+
+	// 4. Q1: 25% time window + severity >= WARN + service == "checkout" + latency_ms > 250.
+	span_ts := reader.header.max_ts_ns - reader.header.min_ts_ns
+	q1_filter := query.Segment_Filter {
+		has_time_range    = true,
+		start_ns          = reader.header.min_ts_ns + span_ts / 4,
+		end_ns            = reader.header.min_ts_ns + span_ts / 2,
+		has_min_severity  = true,
+		min_severity      = 17,
+		has_str_eq        = true,
+		str_col           = "service",
+		str_val           = "checkout",
+		has_i64_gt        = true,
+		i64_col           = "latency_ms",
+		i64_min_exclusive = 250,
+	}
+
+	// Warmup + timed runs.
+	_ = query.scan_segment(&reader, q1_filter, &scratch)
+	q1_iters :: 5
+	t_q1 := time.tick_now()
+	q1_stats: query.Scan_Stats
+	for _ in 0 ..< q1_iters {
+		q1_stats = query.scan_segment(&reader, q1_filter, &scratch)
+	}
+	q1_sec := time.duration_seconds(time.tick_since(t_q1)) / f64(q1_iters)
+	fmt.printfln(
+		"4. Q1 (25%% win+filters):  %7.3f ms | %6.1f M rows/s | matched=%d | granules=%d/%d scanned",
+		q1_sec * 1000.0,
+		f64(n) / q1_sec / 1e6,
+		q1_stats.rows_matched,
+		q1_stats.granules_scanned,
+		q1_stats.granules_total,
+	)
+
+	// 5. Q2: Needle-in-a-haystack trace_id lookup (Split-Block Bloom Filter pruning).
+	q2_filter := query.Segment_Filter {
+		has_trace_id = true,
+		trace_id     = needle_trace,
+	}
+	_ = query.scan_segment(&reader, q2_filter, &scratch)
+	q2_iters :: 20
+	t_q2 := time.tick_now()
+	q2_stats: query.Scan_Stats
+	for _ in 0 ..< q2_iters {
+		q2_stats = query.scan_segment(&reader, q2_filter, &scratch)
+	}
+	q2_us := (time.duration_seconds(time.tick_since(t_q2)) / f64(q2_iters)) * 1e6
+	fmt.printfln(
+		"5. Q2 (trace_id needle):  %7.1f us | matched=%d | granules=%d/%d scanned (%.1f%% pruned)",
+		q2_us,
+		q2_stats.rows_matched,
+		q2_stats.granules_scanned,
+		q2_stats.granules_total,
+		f64(q2_stats.granules_pruned) * 100.0 / f64(q2_stats.granules_total),
+	)
+
+	// 6. Q3: Full-segment dictionary-indexed Group-By (service -> count, avg/max latency_ms).
+	agg0, aok0 := query.aggregate_group_by_str_dict(&reader, "service", "latency_ms", &scratch)
+	assert(aok0, "group-by failed")
+	query.dict_group_agg_destroy(&agg0)
+
+	q3_iters :: 5
+	t_q3 := time.tick_now()
+	agg_final: query.Dict_Group_Agg
+	for iter in 0 ..< q3_iters {
+		agg, aok := query.aggregate_group_by_str_dict(&reader, "service", "latency_ms", &scratch)
+		assert(aok, "group-by failed")
+		if iter == q3_iters - 1 {
+			agg_final = agg
+		} else {
+			query.dict_group_agg_destroy(&agg)
+		}
+	}
+	q3_sec := time.duration_seconds(time.tick_since(t_q3)) / f64(q3_iters)
+	defer query.dict_group_agg_destroy(&agg_final)
+
+	fmt.printfln(
+		"6. Q3 (1M dict group-by): %7.3f ms | %6.1f M rows/s | groups=%d",
+		q3_sec * 1000.0,
+		f64(n) / q3_sec / 1e6,
+		len(agg_final.group_names),
+	)
+}
