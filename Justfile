@@ -64,6 +64,10 @@ run-gateway *args: build-gateway
 bench rows="1000000": build-engine-release
     ./{{engine_bin}} bench {{rows}}
 
+# Run the durable on-disk WAL + mmap multi-segment shard benchmark (default: 1,000,000 rows)
+bench-shard rows="1000000": build-engine-release
+    ./{{engine_bin}} bench-shard {{rows}}
+
 # Remove build artifacts
 clean:
     rm -rf {{bin_dir}}

@@ -506,3 +506,47 @@ aggregate_group_by_str_dict :: proc(
 
 	return agg, true
 }
+
+// scan_batch evaluates a Segment_Filter directly over a hot in-memory Event_Batch (memtable),
+// returning exact matched row count and rows scanned (with O(1) batch-level time-range pruning).
+scan_batch :: proc(b: ^batch.Event_Batch, f: Segment_Filter) -> (matched: u64, scanned: u64) {
+	n := int(b.count)
+	if n == 0 {
+		return 0, 0
+	}
+	if f.has_time_range && (b.max_ts_ns < f.start_ns || b.min_ts_ns > f.end_ns) {
+		return 0, 0
+	}
+
+	ts := b.timestamps_ns[:n]
+	sevs := b.severities[:n]
+	kinds := b.kinds[:n]
+	traces := b.trace_ids[:n]
+
+	for i := 0; i < n; i += 1 {
+		if f.has_time_range && (ts[i] < f.start_ns || ts[i] > f.end_ns) {
+			continue
+		}
+		if f.has_min_severity && sevs[i] < f.min_severity {
+			continue
+		}
+		if f.has_kind_mask && (f.kind_mask & (u32(1) << (u8(kinds[i]) & 31))) == 0 {
+			continue
+		}
+		if f.has_trace_id && traces[i] != f.trace_id {
+			continue
+		}
+		if f.has_str_eq || f.has_i64_gt {
+			raw := batch.batch_payload(b, u32(i))
+			if f.has_str_eq && !sparse_match_str_eq(raw, f.str_col, f.str_val) {
+				continue
+			}
+			if f.has_i64_gt && !sparse_match_i64_gt(raw, f.i64_col, f.i64_min_exclusive) {
+				continue
+			}
+		}
+		matched += 1
+	}
+
+	return matched, u64(n)
+}

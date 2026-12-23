@@ -20,9 +20,10 @@ kiba/
 ├── src/             # Core OLAP storage & query engine in Odin (zero external deps)
 │   ├── main.odin
 │   ├── batch/       # SoA Event_Batch & zero-alloc binary KV payload codec
-│   ├── storage/     # .kseg v1 format, bitpacking codecs, SBBF bloom, dynamic shredder & zero-copy reader
+│   ├── storage/     # .kseg v1 format, SIMD-BP256 codecs, SBBF bloom, dynamic shredder & zero-copy reader
 │   ├── query/       # Granule-pruning vectorized scanner & dict-indexed group-by
-│   └── bench/       # 1M-row observability ingest, flush & query benchmark harness
+│   ├── shard/       # Durable WAL, hot SoA memtable, POSIX mmap segments, L0->L1 compaction & O(1) TTL
+│   └── bench/       # 1M-row .kseg & on-disk multi-segment shard benchmark harness
 ├── cmd/             # Go service entrypoints (kiba-gateway)
 ├── internal/        # Go services internals (consistent shard routing)
 ├── deploy/
@@ -51,6 +52,9 @@ just test
 
 # Run the release-optimized 1M-row .kseg v1 benchmark
 just bench
+
+# Run the durable on-disk WAL + mmap multi-segment shard benchmark
+just bench-shard
 
 # Run the Odin engine smoke entrypoint
 just run-engine

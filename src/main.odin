@@ -9,14 +9,18 @@ import "query"
 import "storage"
 
 main :: proc() {
-	if len(os.args) >= 2 && os.args[1] == "bench" {
+	if len(os.args) >= 2 && (os.args[1] == "bench" || os.args[1] == "bench-shard") {
 		rows := u32(1_000_000)
 		if len(os.args) >= 3 {
 			if parsed, ok := strconv.parse_u64(os.args[2]); ok && parsed > 0 {
 				rows = u32(parsed)
 			}
 		}
-		bench.run_kseg_benchmark(rows)
+		if os.args[1] == "bench-shard" {
+			bench.run_shard_benchmark(rows)
+		} else {
+			bench.run_kseg_benchmark(rows)
+		}
 		return
 	}
 

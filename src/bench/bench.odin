@@ -1,9 +1,11 @@
 package bench
 
 import "core:fmt"
+import "core:os"
 import "core:time"
 import "../batch"
 import "../query"
+import "../shard"
 import "../storage"
 
 @(private)
@@ -265,5 +267,230 @@ run_kseg_benchmark :: proc(row_count: u32 = 1_000_000) {
 		q3_sec * 1000.0,
 		f64(n) / q3_sec / 1e6,
 		len(agg_final.group_names),
+	)
+}
+
+// run_shard_benchmark exercises the full durable on-disk Shard lifecycle:
+// WAL + SoA memtable auto-flush to multiple L0 .kseg files, cold mmap reopen,
+// multi-segment header+granule pruned queries, and L0->L1 compaction.
+run_shard_benchmark :: proc(row_count: u32 = 1_000_000) {
+	n := int(row_count)
+	fmt.printfln("=== Kiba Durable Multi-Segment mmap Shard Benchmark (%d events) ===", n)
+
+	tmp_dir, derr := os.make_directory_temp("", "kiba-bench-shard-*", context.allocator)
+	assert(derr == nil, "make_directory_temp failed")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	hosts: [64]string
+	for i := 0; i < 64; i += 1 {
+		hosts[i] = fmt.aprintf("prod-node-%03d", i + 1)
+	}
+	defer {
+		for h in hosts {
+			delete(h)
+		}
+	}
+
+	// Pre-generate realistic observability events in a source batch.
+	src := batch.batch_init(row_count, n * 128)
+	defer batch.batch_destroy(&src)
+
+	pb := batch.payload_builder_init(256)
+	defer batch.payload_builder_destroy(&pb)
+
+	rng := Rng{state = 0x2026_4b49_4241_0002}
+	cur_ts: i64 = 1_735_000_000_000_000_000
+	needle_row := n * 7 / 10
+	needle_trace: [16]u8
+
+	for i := 0; i < n; i += 1 {
+		r1 := rng_next(&rng)
+		r2 := rng_next(&rng)
+		cur_ts += i64(100_000 + (r1 & 0xFFFFF))
+
+		svc := SERVICES[r1 & 7]
+		reg := REGIONS[(r1 >> 3) & 3]
+		env := ENVS[(r1 >> 5) & 3]
+		host := hosts[(r1 >> 7) & 63]
+		route := ROUTES[(r1 >> 13) & 7]
+		status := STATUSES[int((r1 >> 16) % u64(len(STATUSES)))]
+
+		lat_ms: i64
+		sev: u8
+		if (r2 & 15) == 0 {
+			lat_ms = i64(260 + ((r2 >> 4) & 1023))
+			sev = 21 if status >= 500 else 17
+		} else {
+			lat_ms = i64(5 + ((r2 >> 4) & 63))
+			sev = 9
+		}
+
+		tid := transmute([16]u8)[2]u64{r1 ~ 0xA5A5_5A5A_1234_5678, r2 ~ u64(i + 1)}
+		if i == needle_row {
+			needle_trace = tid
+		}
+
+		batch.payload_builder_reset(&pb)
+		batch.payload_put_str(&pb, "service", svc)
+		batch.payload_put_str(&pb, "region", reg)
+		batch.payload_put_str(&pb, "env", env)
+		batch.payload_put_str(&pb, "host", host)
+		batch.payload_put_str(&pb, "http.route", route)
+		batch.payload_put_i64(&pb, "http.status", status)
+		batch.payload_put_i64(&pb, "latency_ms", lat_ms)
+		batch.payload_put_i64(&pb, "bytes_out", i64(128 + ((r2 >> 16) & 16383)))
+		batch.payload_put_f64(&pb, "cpu_pct", f64(15 + ((r2 >> 30) & 75)) + 0.25)
+		batch.payload_put_bool(&pb, "is_canary", (r2 & 63) == 0)
+		if (r2 & 31) == 7 {
+			batch.payload_put_str(&pb, "retry_reason", "upstream_timeout")
+		}
+
+		_ = batch.batch_append(
+			&src,
+			batch.Event_Envelope{
+				timestamp_ns = cur_ts,
+				shard_key    = r1 & 0xFFFF,
+				kind         = .Span if (r1 & 1) == 0 else .Log,
+				severity     = sev,
+				trace_id     = tid,
+				span_id      = transmute([8]u8)(r1 ~ (r2 >> 1)),
+			},
+			batch.payload_builder_bytes(&pb),
+		)
+	}
+
+	raw_total_bytes := u64(n) * u64(size_of(batch.Event_Envelope)) + u64(len(src.payload_arena))
+
+	opts := shard.shard_options_default()
+	opts.memtable_max_rows = 131_072 // ~8 L0 segments for 1M rows
+	opts.memtable_max_payload_bytes = 64 * 1024 * 1024
+	opts.sync_mode = .Flush
+	opts.verify_on_open = false
+
+	// 1. Durable WAL + Auto-Flush to multiple L0 .kseg files on disk.
+	t_write := time.tick_now()
+	{
+		s, _, ok := shard.shard_open(tmp_dir, opts)
+		assert(ok, "shard_open failed")
+		defer shard.shard_close(&s)
+
+		assert(shard.shard_append_batch(&s, &src), "shard_append_batch failed")
+		assert(shard.shard_flush(&s), "final shard_flush failed")
+
+		st := shard.shard_stats(&s)
+		d_write := time.duration_seconds(time.tick_since(t_write))
+		fmt.printfln(
+			"1. WAL + Flush to disk:   %7.2f ms | %6.2f M rows/s | %6.1f MB/s | L0_segs=%d | disk=%.2f MB (%.2fx)",
+			d_write * 1000.0,
+			f64(n) / d_write / 1e6,
+			f64(raw_total_bytes) / d_write / (1024 * 1024),
+			st.l0_count,
+			f64(st.total_segment_bytes) / (1024 * 1024),
+			f64(raw_total_bytes) / f64(st.total_segment_bytes),
+		)
+	}
+
+	// 2. Cold Reopen from disk via zero-copy POSIX mmap.
+	t_open := time.tick_now()
+	s, info, ok := shard.shard_open(tmp_dir, opts)
+	d_open := time.duration_seconds(time.tick_since(t_open))
+	assert(ok, "cold reopen failed")
+	defer shard.shard_close(&s)
+
+	fmt.printfln(
+		"2. Cold mmap reopen:      %7.3f ms | mapped_segs=%d | wal_rows=%d",
+		d_open * 1000.0,
+		info.segments_loaded,
+		info.wal_replay.rows_replayed,
+	)
+
+	st := shard.shard_stats(&s)
+	span_ts := st.max_ts_ns - st.min_ts_ns
+
+	// 3. Multi-segment Q1 (12.5% window -> prunes most segments at 64B header!).
+	q1_filter := query.Segment_Filter {
+		has_time_range    = true,
+		start_ns          = st.min_ts_ns + span_ts / 4,
+		end_ns            = st.min_ts_ns + (span_ts * 3) / 8,
+		has_min_severity  = true,
+		min_severity      = 17,
+		has_str_eq        = true,
+		str_col           = "service",
+		str_val           = "checkout",
+		has_i64_gt        = true,
+		i64_col           = "latency_ms",
+		i64_min_exclusive = 250,
+	}
+	_ = shard.shard_scan(&s, q1_filter)
+	t_q1 := time.tick_now()
+	q1_res: shard.Shard_Scan_Stats
+	for _ in 0 ..< 5 {
+		q1_res = shard.shard_scan(&s, q1_filter)
+	}
+	q1_sec := time.duration_seconds(time.tick_since(t_q1)) / 5.0
+	fmt.printfln(
+		"3. Multi-seg Q1 (12.5%%):  %7.3f ms | %6.1f M rows/s | matched=%d | segs=%d/%d | grans=%d/%d",
+		q1_sec * 1000.0,
+		f64(n) / q1_sec / 1e6,
+		q1_res.rows_matched,
+		q1_res.segments_scanned,
+		q1_res.segments_total,
+		q1_res.granules_scanned,
+		q1_res.granules_total,
+	)
+
+	// 4. Multi-segment Q2 (trace_id needle across all mmap'd segments).
+	q2_filter := query.Segment_Filter{has_trace_id = true, trace_id = needle_trace}
+	_ = shard.shard_scan(&s, q2_filter)
+	t_q2 := time.tick_now()
+	q2_res: shard.Shard_Scan_Stats
+	for _ in 0 ..< 20 {
+		q2_res = shard.shard_scan(&s, q2_filter)
+	}
+	q2_us := (time.duration_seconds(time.tick_since(t_q2)) / 20.0) * 1e6
+	fmt.printfln(
+		"4. Multi-seg Q2 (trace):  %7.1f us | matched=%d | grans=%d/%d scanned (%.1f%% pruned)",
+		q2_us,
+		q2_res.rows_matched,
+		q2_res.granules_scanned,
+		q2_res.granules_total,
+		f64(q2_res.granules_pruned) * 100.0 / f64(q2_res.granules_total),
+	)
+
+	// 5. Multi-segment Q3 (1M-row group-by merged across all mmap'd segments).
+	agg0, aok0 := shard.shard_group_by_str_dict(&s, "service", "latency_ms")
+	assert(aok0, "shard group-by failed")
+	query.dict_group_agg_destroy(&agg0)
+
+	t_q3 := time.tick_now()
+	for _ in 0 ..< 5 {
+		a, ok3 := shard.shard_group_by_str_dict(&s, "service", "latency_ms")
+		assert(ok3, "shard group-by failed")
+		query.dict_group_agg_destroy(&a)
+	}
+	q3_sec := time.duration_seconds(time.tick_since(t_q3)) / 5.0
+	fmt.printfln(
+		"5. Multi-seg Q3 (1M grp): %7.3f ms | %6.1f M rows/s",
+		q3_sec * 1000.0,
+		f64(n) / q3_sec / 1e6,
+	)
+
+	// 6. L0 -> L1 Compaction (merge all L0 segments into a single globally sorted L1 .kseg).
+	t_comp := time.tick_now()
+	merged_n, comp_ok := shard.shard_compact_l0(&s)
+	d_comp := time.duration_seconds(time.tick_since(t_comp))
+	assert(comp_ok, "shard_compact_l0 failed")
+
+	st_l1 := shard.shard_stats(&s)
+	fmt.printfln(
+		"6. L0->L1 Compaction:     %7.2f ms | merged %d L0 -> %d L1 | disk=%.2f MB (%.2fx)",
+		d_comp * 1000.0,
+		merged_n,
+		st_l1.l1_count,
+		f64(st_l1.total_segment_bytes) / (1024 * 1024),
+		f64(raw_total_bytes) / f64(st_l1.total_segment_bytes),
 	)
 }

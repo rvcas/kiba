@@ -337,3 +337,169 @@ segment_decode_str_ids_granule :: proc(
 	bitpack_u32_decode(blk, desc.dict_bit_width, scratch.dict_ids_buf[:rc])
 	return scratch.dict_ids_buf[:rc], true
 }
+
+// segment_reconstruct_into_batch losslessly decodes every row from a .kseg segment
+// (envelope + all promoted columns + sparse tail) and appends it to dst for L0->L1 compaction.
+segment_reconstruct_into_batch :: proc(
+	r: ^Segment_Reader,
+	dst: ^batch.Event_Batch,
+	scratch: ^Scan_Scratch,
+	allocator := context.allocator,
+) -> bool {
+	if r.header.row_count == 0 {
+		return true
+	}
+
+	pc := len(r.col_descs)
+	gran_rows := int(r.header.granule_rows)
+
+	Col_Decode_Cache :: struct {
+		name:         string,
+		attr_type:    batch.Attr_Type,
+		presence:     []u64,
+		f64_vals:     []f64,
+		bool_bits:    []u64,
+		dict_offsets: []u32,
+		dict_bytes:   []u8,
+		i64_gran:     []i64,
+		str_gran:     []u32,
+	}
+
+	caches := make([]Col_Decode_Cache, pc, allocator)
+	defer {
+		for &c in caches {
+			delete(c.i64_gran, allocator)
+			delete(c.str_gran, allocator)
+		}
+		delete(caches, allocator)
+	}
+
+	for ci := 0; ci < pc; ci += 1 {
+		desc := r.col_descs[ci]
+		c := &caches[ci]
+		c.name = segment_col_name(r, ci)
+		c.attr_type = batch.Attr_Type(desc.attr_type)
+		pres, pok := segment_col_presence(r, ci)
+		if !pok {
+			return false
+		}
+		c.presence = pres
+
+		switch c.attr_type {
+		case .Int64:
+			c.i64_gran = make([]i64, gran_rows, allocator)
+		case .Float64:
+			vals, ok := segment_col_f64_values(r, ci)
+			if !ok {
+				return false
+			}
+			c.f64_vals = vals
+		case .Bool:
+			bits, ok := segment_col_bool_bits(r, ci)
+			if !ok {
+				return false
+			}
+			c.bool_bits = bits
+		case .String:
+			offs, bytes, ok := segment_col_str_dict(r, ci)
+			if !ok {
+				return false
+			}
+			c.dict_offsets = offs
+			c.dict_bytes = bytes
+			c.str_gran = make([]u32, gran_rows, allocator)
+		case .Null:
+			// unused
+		}
+	}
+
+	pb := batch.payload_builder_init(256, allocator)
+	defer batch.payload_builder_destroy(&pb)
+
+	for g := 0; g < len(r.granules); g += 1 {
+		gm := r.granules[g]
+		r0 := int(gm.row_offset)
+		rc := int(gm.row_count)
+
+		ts_slice, ts_ok := segment_decode_ts_granule(r, g, scratch)
+		if !ts_ok {
+			return false
+		}
+
+		// Decode all compressed promoted columns for this granule once.
+		for ci := 0; ci < pc; ci += 1 {
+			c := &caches[ci]
+			#partial switch c.attr_type {
+			case .Int64:
+				blocks, ok := segment_col_i64_blocks(r, ci)
+				if !ok {
+					return false
+				}
+				bref := blocks[g]
+				blk := r.raw[bref.offset : bref.offset+u64(bref.len)]
+				if !for_i64_granule_decode(blk, c.i64_gran[:rc], scratch.u64_tmp[:rc]) {
+					return false
+				}
+			case .String:
+				blocks, ok := segment_col_str_blocks(r, ci)
+				if !ok {
+					return false
+				}
+				desc := r.col_descs[ci]
+				bref := blocks[g]
+				blk := r.raw[bref.offset : bref.offset+u64(bref.len)]
+				bitpack_u32_decode(blk, desc.dict_bit_width, c.str_gran[:rc])
+			}
+		}
+
+		for li := 0; li < rc; li += 1 {
+			abs_row := r0 + li
+			batch.payload_builder_reset(&pb)
+
+			// Re-emit promoted attributes.
+			for ci := 0; ci < pc; ci += 1 {
+				c := &caches[ci]
+				if !bitset_get(c.presence, abs_row) {
+					continue
+				}
+				switch c.attr_type {
+				case .Int64:
+					batch.payload_put_i64(&pb, c.name, c.i64_gran[li])
+				case .Float64:
+					batch.payload_put_f64(&pb, c.name, c.f64_vals[abs_row])
+				case .Bool:
+					batch.payload_put_bool(&pb, c.name, bitset_get(c.bool_bits, abs_row))
+				case .String:
+					did := c.str_gran[li]
+					val := segment_col_str_dict_value(c.dict_offsets, c.dict_bytes, did)
+					batch.payload_put_str(&pb, c.name, val)
+				case .Null:
+				}
+			}
+
+			// Re-emit lossless sparse tail attributes.
+			sp := segment_row_sparse_payload(r, u32(abs_row))
+			if len(sp) > 0 {
+				it := batch.payload_iter_init(sp)
+				for f in batch.payload_iter_next(&it) {
+					batch.payload_put_value(&pb, f.key, f.value)
+				}
+			}
+
+			env := batch.Event_Envelope {
+				timestamp_ns = ts_slice[li],
+				shard_key    = r.shard_keys[abs_row],
+				kind         = batch.Event_Kind(r.kinds[abs_row]),
+				severity     = r.severities[abs_row],
+				trace_id     = r.trace_ids[abs_row],
+				span_id      = r.span_ids[abs_row],
+			}
+			payload_bytes := batch.payload_builder_bytes(&pb) if pb.field_count > 0 else nil
+			if !batch.batch_append(dst, env, payload_bytes) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
