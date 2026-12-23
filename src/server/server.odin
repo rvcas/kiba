@@ -1,11 +1,13 @@
 package server
 
 import "base:intrinsics"
+import "core:c/libc"
 import "core:fmt"
 import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import "../batch"
 import "../kql"
 import "../shard"
@@ -54,12 +56,39 @@ Wire_Pong_Payload :: struct #packed {
 
 #assert(size_of(Wire_Pong_Payload) == 56)
 
-// Server wraps one durable Kiba Shard behind a zero-dependency multi-connection TCP listener.
+// Server_Config configures the durable shard server, background maintenance, and retention policy.
+Server_Config :: struct {
+	addr:                 string,
+	data_dir:             string,
+	sync_mode:            shard.Sync_Mode,
+	flush_interval_ns:    i64, // 0 = size-based flush only
+	compact_l0_threshold: int, // 0 = manual only; >=2 triggers background L0->L1 compaction
+	retention_ns:         i64, // 0 = keep forever; >0 drops segments with max_ts_ns < now - retention_ns
+}
+
+// Server wraps one durable Kiba Shard behind an RW_Mutex-synchronized TCP listener with
+// concurrent queries, background flush/compaction/TTL maintenance, and graceful SIGINT/SIGTERM shutdown.
 Server :: struct {
-	sh:        ^shard.Shard,
-	mu:        sync.Mutex,
-	listen_ep: net.Endpoint,
-	sock:      net.TCP_Socket,
+	cfg:            Server_Config,
+	sh:             ^shard.Shard,
+	rw:             sync.RW_Mutex,
+	listen_ep:      net.Endpoint,
+	sock:           net.TCP_Socket,
+	last_flush_ns:  i64,
+	stopping:       bool,
+}
+
+@(private)
+g_signal_stop: i32 = 0
+
+@(private)
+handle_stop_signal :: proc "c" (_: i32) {
+	sync.atomic_store(&g_signal_stop, 1)
+}
+
+@(private)
+server_should_stop :: #force_inline proc(srv: ^Server) -> bool {
+	return sync.atomic_load(&g_signal_stop) != 0 || sync.atomic_load(&srv.stopping)
 }
 
 @(private)
@@ -165,8 +194,8 @@ handle_ingest_batch :: proc(srv: ^Server, body: []u8) -> (rows_written: u32, err
 		}
 	}
 
-	sync.mutex_lock(&srv.mu)
-	defer sync.mutex_unlock(&srv.mu)
+	sync.rw_mutex_lock(&srv.rw)
+	defer sync.rw_mutex_unlock(&srv.rw)
 	if !shard.shard_append_batch(srv.sh, &b) {
 		return 0, "shard_append_batch failed", false
 	}
@@ -190,7 +219,7 @@ handle_connection :: proc(t: ^thread.Thread) {
 		delete(resp_buf)
 	}
 
-	for {
+	for !server_should_stop(srv) {
 		hdr: Wire_Frame_Header
 		if !recv_exact(client, mem.ptr_to_bytes(&hdr)) {
 			return
@@ -213,9 +242,9 @@ handle_connection :: proc(t: ^thread.Thread) {
 
 		switch Wire_Op(hdr.op) {
 		case .Ping:
-			sync.mutex_lock(&srv.mu)
+			sync.rw_mutex_shared_lock(&srv.rw)
 			st := shard.shard_stats(srv.sh)
-			sync.mutex_unlock(&srv.mu)
+			sync.rw_mutex_shared_unlock(&srv.rw)
 
 			pong := Wire_Pong_Payload {
 				memtable_rows       = u64le(st.memtable_rows),
@@ -240,9 +269,12 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 
 		case .Flush:
-			sync.mutex_lock(&srv.mu)
+			sync.rw_mutex_lock(&srv.rw)
 			ok := shard.shard_flush(srv.sh)
-			sync.mutex_unlock(&srv.mu)
+			if ok {
+				srv.last_flush_ns = time.time_to_unix_nano(time.now())
+			}
+			sync.rw_mutex_unlock(&srv.rw)
 			if !ok {
 				if !send_error(client, "shard_flush failed") { return }
 			} else {
@@ -250,9 +282,9 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 
 		case .Compact:
-			sync.mutex_lock(&srv.mu)
+			sync.rw_mutex_lock(&srv.rw)
 			n_comp, ok := shard.shard_compact_l0(srv.sh)
-			sync.mutex_unlock(&srv.mu)
+			sync.rw_mutex_unlock(&srv.rw)
 			if !ok {
 				if !send_error(client, "shard_compact_l0 failed") { return }
 			} else {
@@ -262,9 +294,10 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 
 		case .Query_Plan:
-			sync.mutex_lock(&srv.mu)
+			// Shared read lock allows unlimited concurrent queries to run in parallel!
+			sync.rw_mutex_shared_lock(&srv.rw)
 			ok := kql.execute_plan_wire(srv.sh, req_buf[:body_len], &resp_buf)
-			sync.mutex_unlock(&srv.mu)
+			sync.rw_mutex_shared_unlock(&srv.rw)
 			if !ok {
 				if !send_error(client, "invalid KPLN query plan") { return }
 			} else {
@@ -284,9 +317,9 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 			dsl := string(req_buf[12 : 12+dsl_len])
 
-			sync.mutex_lock(&srv.mu)
+			sync.rw_mutex_shared_lock(&srv.rw)
 			emsg, ok := kql.execute_dsl_wire(srv.sh, dsl, now_ns, &resp_buf)
-			sync.mutex_unlock(&srv.mu)
+			sync.rw_mutex_shared_unlock(&srv.rw)
 			if !ok {
 				if !send_error(client, emsg) { return }
 			} else {
@@ -299,49 +332,126 @@ handle_connection :: proc(t: ^thread.Thread) {
 	}
 }
 
-// run_shard_server opens a durable Shard at data_dir and serves the KIBA v1 binary TCP protocol on addr.
-run_shard_server :: proc(addr: string, data_dir: string, sync_mode := shard.Sync_Mode.Flush) -> bool {
-	ep, ep_ok := net.parse_endpoint(addr)
+// maintenance_loop runs periodic time-based memtable flushes, automatic L0->L1 compaction,
+// and O(1) TTL retention drops without blocking normal queries unless mutating segment lists.
+@(private)
+maintenance_loop :: proc(t: ^thread.Thread) {
+	srv := (^Server)(t.data)
+	for !server_should_stop(srv) {
+		time.sleep(500 * time.Millisecond)
+		if server_should_stop(srv) {
+			break
+		}
+
+		now_ns := time.time_to_unix_nano(time.now())
+
+		// 1. Check whether periodic flush, auto-compaction, or TTL drop is needed under a quick shared lock.
+		need_flush := false
+		need_compact := false
+		need_ttl := false
+
+		sync.rw_mutex_shared_lock(&srv.rw)
+		st := shard.shard_stats(srv.sh)
+		if srv.cfg.flush_interval_ns > 0 && st.memtable_rows > 0 && (now_ns - srv.last_flush_ns) >= srv.cfg.flush_interval_ns {
+			need_flush = true
+		}
+		if srv.cfg.compact_l0_threshold >= 2 && int(st.l0_count) >= srv.cfg.compact_l0_threshold {
+			need_compact = true
+		}
+		if srv.cfg.retention_ns > 0 && st.segment_count > 0 && st.min_ts_ns < (now_ns - srv.cfg.retention_ns) {
+			need_ttl = true
+		}
+		sync.rw_mutex_shared_unlock(&srv.rw)
+
+		if !need_flush && !need_compact && !need_ttl {
+			continue
+		}
+
+		sync.rw_mutex_lock(&srv.rw)
+		if need_flush && srv.sh.memtable.count > 0 {
+			if shard.shard_flush(srv.sh) {
+				srv.last_flush_ns = now_ns
+			}
+		}
+		if need_compact {
+			_, _ = shard.shard_compact_l0(srv.sh)
+		}
+		if need_ttl {
+			cutoff := now_ns - srv.cfg.retention_ns
+			dropped, freed := shard.shard_drop_before(srv.sh, cutoff)
+			if dropped > 0 {
+				fmt.printfln("kiba-engine retention: dropped %d expired segments (%d bytes freed)", dropped, freed)
+			}
+		}
+		sync.rw_mutex_unlock(&srv.rw)
+	}
+}
+
+// run_shard_server opens a durable Shard and serves the KIBA v1 TCP protocol with RWLock
+// concurrent queries, background maintenance, and graceful SIGINT/SIGTERM flush-and-exit.
+run_shard_server :: proc(cfg: Server_Config) -> bool {
+	ep, ep_ok := net.parse_endpoint(cfg.addr)
 	if !ep_ok {
-		fmt.eprintfln("kiba-engine serve: invalid listen address %q (expected host:port)", addr)
+		fmt.eprintfln("kiba-engine serve: invalid listen address %q (expected host:port)", cfg.addr)
 		return false
 	}
 
 	opts := shard.shard_options_default()
-	opts.sync_mode = sync_mode
-	sh, info, sh_ok := shard.shard_open(data_dir, opts)
+	opts.sync_mode = cfg.sync_mode
+	sh, info, sh_ok := shard.shard_open(cfg.data_dir, opts)
 	if !sh_ok {
-		fmt.eprintfln("kiba-engine serve: failed to open shard at %s", data_dir)
+		fmt.eprintfln("kiba-engine serve: failed to open shard at %s", cfg.data_dir)
 		return false
 	}
 	defer shard.shard_close(&sh)
 
 	listen_sock, lerr := net.listen_tcp(ep)
 	if lerr != nil {
-		fmt.eprintfln("kiba-engine serve: listen %s failed: %v", addr, lerr)
+		fmt.eprintfln("kiba-engine serve: listen %s failed: %v", cfg.addr, lerr)
 		return false
 	}
 	defer net.close(listen_sock)
 
+	// Non-blocking listen socket allows sub-100ms graceful SIGTERM/SIGINT exit.
+	_ = net.set_blocking(listen_sock, false)
+
+	sync.atomic_store(&g_signal_stop, 0)
+	_ = libc.signal(libc.SIGINT, handle_stop_signal)
+	_ = libc.signal(libc.SIGTERM, handle_stop_signal)
+
 	srv := Server {
-		sh        = &sh,
-		listen_ep = ep,
-		sock      = listen_sock,
+		cfg           = cfg,
+		sh            = &sh,
+		listen_ep     = ep,
+		sock          = listen_sock,
+		last_flush_ns = time.time_to_unix_nano(time.now()),
+	}
+
+	maint_thr := thread.create(maintenance_loop)
+	if maint_thr != nil {
+		maint_thr.init_context = context
+		maint_thr.data = &srv
+		thread.start(maint_thr)
 	}
 
 	fmt.printfln(
-		"kiba-engine listening on %s | dir=%s | segments=%d | wal_replayed=%d",
-		addr,
-		data_dir,
+		"kiba-engine listening on %s | dir=%s | segments=%d | wal_replayed=%d | flush_s=%d | compact_l0=%d | retention_s=%d",
+		cfg.addr,
+		cfg.data_dir,
 		info.segments_loaded,
 		info.wal_replay.rows_replayed,
+		cfg.flush_interval_ns / 1_000_000_000,
+		cfg.compact_l0_threshold,
+		cfg.retention_ns / 1_000_000_000,
 	)
 
-	for {
+	for !server_should_stop(&srv) {
 		client, _, aerr := net.accept_tcp(listen_sock)
 		if aerr != nil {
+			time.sleep(20 * time.Millisecond)
 			continue
 		}
+		_ = net.set_blocking(client, true)
 		args := new(Conn_Args)
 		args.srv = &srv
 		args.client = client
@@ -354,4 +464,19 @@ run_shard_server :: proc(addr: string, data_dir: string, sync_mode := shard.Sync
 			net.close(client)
 		}
 	}
+
+	// Graceful shutdown: stop background maintenance and flush hot memtable cleanly to disk.
+	sync.atomic_store(&srv.stopping, true)
+	if maint_thr != nil {
+		thread.join(maint_thr)
+		thread.destroy(maint_thr)
+	}
+
+	sync.rw_mutex_lock(&srv.rw)
+	if sh.memtable.count > 0 {
+		fmt.printfln("kiba-engine graceful shutdown: flushing %d hot memtable rows to .kseg...", sh.memtable.count)
+		_ = shard.shard_flush(&sh)
+	}
+	sync.rw_mutex_unlock(&srv.rw)
+	return true
 }

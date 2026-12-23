@@ -109,6 +109,11 @@ func TestReconcileClusterCreateReadyAndScale(t *testing.T) {
 		},
 		Spec: api.KibaClusterSpec{
 			Shards: 3,
+			Engine: api.EngineSpec{
+				FlushInterval:    "15s",
+				CompactThreshold: 6,
+				Retention:        "14d",
+			},
 			Gateway: api.GatewaySpec{
 				Replicas: 2,
 			},
@@ -135,11 +140,24 @@ func TestReconcileClusterCreateReadyAndScale(t *testing.T) {
 		}
 	}
 
-	// Verify Gateway Deployment received all 3 headless shard DNS endpoints in -shards!
+	// Verify Shard StatefulSet received lifecycle & retention flags.
+	stsArgs := extractContainerArgs(t, mock.objects[stsPath])
+	for _, want := range []string{"--flush-interval", "15s", "--compact-threshold", "6", "--retention", "14d"} {
+		if !containsArg(stsArgs, want) {
+			t.Fatalf("engine args %v missing %q", stsArgs, want)
+		}
+	}
+
+	// Verify Gateway Deployment received all 3 headless shard DNS endpoints AND Prometheus annotations!
 	gwArgs := extractContainerArgs(t, mock.objects[gwPath])
 	want3 := strings.Join(ShardEndpoints("obs", "kiba-system", 3), ",")
 	if !containsArg(gwArgs, want3) {
 		t.Fatalf("gateway args %v missing 3-shard DNS list %q", gwArgs, want3)
+	}
+	gwMeta := mock.objects[gwPath]["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)
+	ann := gwMeta["annotations"].(map[string]any)
+	if ann["prometheus.io/scrape"] != "true" || ann["prometheus.io/path"] != "/metrics" || ann["prometheus.io/port"] != "8080" {
+		t.Fatalf("unexpected gateway Prometheus annotations: %+v", ann)
 	}
 
 	// 2. Simulate Pods becoming ready -> reconcile must transition KibaCluster to Phase=Ready.

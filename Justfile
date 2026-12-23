@@ -64,7 +64,7 @@ test-operator:
 
 # Build Odin engine and run live 3-shard Go gateway <-> Odin shard cluster integration tests
 test-cluster: build-engine
-    KIBA_ENGINE_BIN=$PWD/{{engine_bin}} go test -v -race -count=1 ./internal/cluster/...
+    KIBA_ENGINE_BIN=$PWD/{{engine_bin}} go test -v -race -count=1 ./internal/cluster/... ./cmd/kiba-gateway/...
 
 # Type-check Odin and vet Go without emitting binaries
 check:

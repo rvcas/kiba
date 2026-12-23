@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/rvcas/kiba/internal/cluster"
+	"github.com/rvcas/kiba/internal/metrics"
+	"github.com/rvcas/kiba/internal/otlp"
 	"github.com/rvcas/kiba/internal/wire"
 )
 
@@ -88,13 +91,29 @@ func toWireEvent(je jsonEvent) wire.IngestEvent {
 	return ev
 }
 
+func readRequestBody(r *http.Request, limit int64) ([]byte, error) {
+	var src io.Reader = r.Body
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		src = gz
+	}
+	return io.ReadAll(io.LimitReader(src, limit))
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func newHTTPHandler(coord *cluster.Coordinator) http.Handler {
+func newHTTPHandler(coord *cluster.Coordinator, reg *metrics.Registry) http.Handler {
+	if reg == nil {
+		reg = metrics.NewRegistry()
+	}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -118,15 +137,24 @@ func newHTTPHandler(coord *cluster.Coordinator) http.Handler {
 		})
 	})
 
+	// GET /metrics exposes Prometheus text format (0.0.4) with gateway counters and live shard gauges.
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", metrics.ContentType)
+		w.WriteHeader(http.StatusOK)
+		reg.WritePrometheus(w, coord.Health())
+	})
+
 	// POST /v1/ingest accepts either a JSON array of events or newline-delimited JSON (NDJSON).
 	mux.HandleFunc("POST /v1/ingest", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+		body, err := readRequestBody(r, 64<<20)
 		if err != nil {
+			reg.RecordIngest("kiba", 0, err)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		trimmed := bytes.TrimSpace(body)
 		if len(trimmed) == 0 {
+			reg.RecordIngest("kiba", 0, io.EOF)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty ingest body"})
 			return
 		}
@@ -135,6 +163,7 @@ func newHTTPHandler(coord *cluster.Coordinator) http.Handler {
 		if trimmed[0] == '[' {
 			var list []jsonEvent
 			if err := json.Unmarshal(trimmed, &list); err != nil {
+				reg.RecordIngest("kiba", 0, err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
@@ -152,12 +181,14 @@ func newHTTPHandler(coord *cluster.Coordinator) http.Handler {
 				}
 				var je jsonEvent
 				if err := json.Unmarshal(line, &je); err != nil {
+					reg.RecordIngest("kiba", 0, err)
 					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 					return
 				}
 				wireEvents = append(wireEvents, toWireEvent(je))
 			}
 			if err := sc.Err(); err != nil {
+				reg.RecordIngest("kiba", 0, err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
@@ -165,16 +196,72 @@ func newHTTPHandler(coord *cluster.Coordinator) http.Handler {
 
 		res, err := coord.Ingest(wireEvents)
 		if err != nil {
+			reg.RecordIngest("kiba", 0, err)
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}
+		reg.RecordIngest("kiba", res.TotalWritten, nil)
 		writeJSON(w, http.StatusOK, res)
+	})
+
+	// POST /v1/logs accepts OpenTelemetry OTLP/HTTP JSON ExportLogsServiceRequest batches.
+	mux.HandleFunc("POST /v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		body, err := readRequestBody(r, 64<<20)
+		if err != nil {
+			reg.RecordIngest("otlp_logs", 0, err)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		events, err := otlp.DecodeLogs(body)
+		if err != nil {
+			reg.RecordIngest("otlp_logs", 0, err)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(events) > 0 {
+			res, err := coord.Ingest(events)
+			if err != nil {
+				reg.RecordIngest("otlp_logs", 0, err)
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				return
+			}
+			reg.RecordIngest("otlp_logs", res.TotalWritten, nil)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"partialSuccess": map[string]any{}})
+	})
+
+	// POST /v1/traces accepts OpenTelemetry OTLP/HTTP JSON ExportTraceServiceRequest batches.
+	mux.HandleFunc("POST /v1/traces", func(w http.ResponseWriter, r *http.Request) {
+		body, err := readRequestBody(r, 64<<20)
+		if err != nil {
+			reg.RecordIngest("otlp_traces", 0, err)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		events, err := otlp.DecodeTraces(body)
+		if err != nil {
+			reg.RecordIngest("otlp_traces", 0, err)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(events) > 0 {
+			res, err := coord.Ingest(events)
+			if err != nil {
+				reg.RecordIngest("otlp_traces", 0, err)
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				return
+			}
+			reg.RecordIngest("otlp_traces", res.TotalWritten, nil)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"partialSuccess": map[string]any{}})
 	})
 
 	// POST /v1/query accepts raw KQL DSL (text/plain) or {"dsl":"...", "now_ns":...}.
 	mux.HandleFunc("POST /v1/query", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		start := time.Now()
+		body, err := readRequestBody(r, 1<<20)
 		if err != nil {
+			reg.RecordQuery("dsl", time.Since(start), 0, wire.ScanStats{}, err)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -187,6 +274,7 @@ func newHTTPHandler(coord *cluster.Coordinator) http.Handler {
 				NowNS int64  `json:"now_ns"`
 			}
 			if err := json.Unmarshal(trimmed, &req); err != nil {
+				reg.RecordQuery("dsl", time.Since(start), 0, wire.ScanStats{}, err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
@@ -196,30 +284,37 @@ func newHTTPHandler(coord *cluster.Coordinator) http.Handler {
 			}
 		}
 		if strings.TrimSpace(dsl) == "" {
+			reg.RecordQuery("dsl", time.Since(start), 0, wire.ScanStats{}, io.EOF)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty query DSL"})
 			return
 		}
 
 		resp, err := coord.QueryDSL(dsl, nowNS)
 		if err != nil {
+			reg.RecordQuery("dsl", time.Since(start), 0, wire.ScanStats{}, err)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		reg.RecordQuery("dsl", time.Since(start), resp.MatchedRows, resp.Stats, nil)
 		writeJSON(w, http.StatusOK, resp)
 	})
 
 	// POST /v1/query/plan accepts canonical KPLN v1 binary plans directly from SDKs (zero parsing!).
 	mux.HandleFunc("POST /v1/query/plan", func(w http.ResponseWriter, r *http.Request) {
-		planBytes, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		start := time.Now()
+		planBytes, err := readRequestBody(r, 1<<20)
 		if err != nil || len(planBytes) == 0 {
+			reg.RecordQuery("plan", time.Since(start), 0, wire.ScanStats{}, io.EOF)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty KPLN plan body"})
 			return
 		}
 		resp, err := coord.QueryPlan(planBytes)
 		if err != nil {
+			reg.RecordQuery("plan", time.Since(start), 0, wire.ScanStats{}, err)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		reg.RecordQuery("plan", time.Since(start), resp.MatchedRows, resp.Stats, nil)
 		writeJSON(w, http.StatusOK, resp)
 	})
 
@@ -262,9 +357,10 @@ func main() {
 	}
 	defer coord.Close()
 
+	reg := metrics.NewRegistry()
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newHTTPHandler(coord),
+		Handler:           newHTTPHandler(coord, reg),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

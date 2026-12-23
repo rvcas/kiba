@@ -436,12 +436,12 @@ parse_kind_enum :: proc(name: string) -> (i64, bool) {
 @(private)
 parse_severity_enum :: proc(name: string) -> (i64, bool) {
 	switch name {
-	case "trace": return 1, true
-	case "debug": return 5, true
-	case "info":  return 9, true
-	case "warn", "warning": return 17, true
-	case "error", "err":    return 21, true
-	case "fatal", "crit":   return 24, true
+	case "trace":           return 1, true
+	case "debug":           return 5, true
+	case "info":            return 9, true
+	case "warn", "warning": return 13, true
+	case "error", "err":    return 17, true
+	case "fatal", "crit":   return 21, true
 	}
 	return 0, false
 }

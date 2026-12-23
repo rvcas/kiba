@@ -62,6 +62,18 @@ spec:
                       type: string
                       enum: [none, flush, batch]
                       default: flush
+                    flushInterval:
+                      type: string
+                      default: "30s"
+                      description: Periodic memtable flush interval (e.g. 30s, 5m; 0 disables time-based flush).
+                    compactThreshold:
+                      type: integer
+                      minimum: 0
+                      default: 4
+                      description: Number of L0 segments that triggers automatic background L0->L1 compaction.
+                    retention:
+                      type: string
+                      description: Optional O(1) TTL retention window (e.g. 7d, 30d; empty keeps forever).
                     storageSize:
                       type: string
                       default: 100Gi

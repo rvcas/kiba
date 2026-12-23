@@ -21,6 +21,7 @@ spec:
         {{- include "kiba.labels" . | nindent 8 }}
         app.kubernetes.io/component: shard
     spec:
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -45,6 +46,14 @@ spec:
             - "/var/lib/kiba"
             - "--sync"
             - "{{ .Values.engine.syncMode }}"
+            - "--flush-interval"
+            - "{{ .Values.engine.flushInterval }}"
+            - "--compact-threshold"
+            - "{{ .Values.engine.compactThreshold }}"
+            {{- if .Values.engine.retention }}
+            - "--retention"
+            - "{{ .Values.engine.retention }}"
+            {{- end }}
           ports:
             - name: kiba-wire
               containerPort: {{ .Values.engine.port }}

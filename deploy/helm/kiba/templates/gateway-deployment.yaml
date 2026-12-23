@@ -18,6 +18,10 @@ spec:
       labels:
         {{- include "kiba.labels" . | nindent 8 }}
         app.kubernetes.io/component: gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.gateway.service.port | quote }}
+        prometheus.io/path: "/metrics"
     spec:
       securityContext:
         runAsNonRoot: true

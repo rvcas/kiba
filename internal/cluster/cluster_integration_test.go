@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -253,5 +255,144 @@ func TestLiveThreeShardOdinClusterEndToEnd(t *testing.T) {
 		traceResp.Rows[1].TimestampNS != baseTS+250*1_000_000_000 ||
 		traceResp.Rows[2].TimestampNS != baseTS+590*1_000_000_000 {
 		t.Fatalf("trace rows not globally sorted: %+v", traceResp.Rows)
+	}
+
+	// 6. Concurrent readers exercising Odin server's sync.RW_Mutex shared locks!
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			if id%2 == 0 {
+				r, err := coord.QueryPlan(aggPlan)
+				if err != nil || len(r.AggRows) != 3 || r.AggRows[0].RowCount != expectedCheckoutCount {
+					errCh <- fmt.Errorf("concurrent plan %d failed: err=%v resp=%+v", id, err, r)
+				}
+			} else {
+				r, err := coord.QueryDSL(`@all | service == "checkout" && latency_ms > 250`, baseTS+1000*1_000_000_000)
+				if err != nil || r.MatchedRows != expectedCheckoutHighLat {
+					errCh <- fmt.Errorf("concurrent dsl %d failed: err=%v resp=%+v", id, err, r)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestGracefulSIGTERMFlushesMemtableAndRecovers(t *testing.T) {
+	engineBin := findEngineBin()
+	if engineBin == "" {
+		t.Skip("kiba-engine binary not built (run `just test-cluster`)")
+	}
+
+	dir := t.TempDir()
+	addr := pickFreeAddr(t)
+
+	// Start shard with time-based flush disabled so only graceful SIGTERM flushes the hot memtable!
+	cmd := exec.Command(engineBin, "serve", "--addr", addr, "--dir", dir, "--sync", "flush", "--flush-interval", "0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start kiba-engine: %v", err)
+	}
+	waitHealthy := func(c *Coordinator) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if h := c.Health(); len(h) == 1 && h[0].Healthy {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("shard %s did not become healthy", addr)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	coord1, err := NewCoordinator([]string{addr}, 5*time.Second)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	waitHealthy(coord1)
+
+	const nRows = 50
+	baseTS := int64(1_735_000_000_000_000_000)
+	events := make([]wire.IngestEvent, nRows)
+	for i := 0; i < nRows; i++ {
+		events[i] = wire.IngestEvent{
+			TimestampNS: baseTS + int64(i)*1_000_000_000,
+			ShardKey:    uint64(i + 1),
+			Kind:        wire.KindLog,
+			Severity:    17,
+			Attrs: map[string]any{
+				"service": "sigterm-svc",
+				"seq":     int64(i),
+			},
+		}
+	}
+	if _, err := coord1.Ingest(events); err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("Ingest failed: %v", err)
+	}
+	// Confirm rows are still in hot memtable (0 flushed segments).
+	hBefore := coord1.Health()[0]
+	if hBefore.MemtableRows != nRows || hBefore.SegmentCount != 0 {
+		_ = cmd.Process.Kill()
+		t.Fatalf("expected %d hot memtable rows & 0 segments before SIGTERM, got %+v", nRows, hBefore)
+	}
+	coord1.Close()
+
+	// Send SIGTERM and expect graceful flush-and-exit with code 0!
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("signal SIGTERM: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("kiba-engine exited with error on SIGTERM: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("kiba-engine did not exit gracefully within 5s after SIGTERM")
+	}
+
+	// Restart shard on the exact same data dir and verify hot memtable was flushed to immutable .kseg!
+	addr2 := pickFreeAddr(t)
+	cmd2 := exec.Command(engineBin, "serve", "--addr", addr2, "--dir", dir, "--sync", "flush")
+	if err := cmd2.Start(); err != nil {
+		t.Fatalf("restart kiba-engine: %v", err)
+	}
+	defer func() {
+		if cmd2.Process != nil {
+			_ = cmd2.Process.Kill()
+			_, _ = cmd2.Process.Wait()
+		}
+	}()
+
+	coord2, err := NewCoordinator([]string{addr2}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewCoordinator restart: %v", err)
+	}
+	defer coord2.Close()
+	waitHealthy(coord2)
+
+	hAfter := coord2.Health()[0]
+	if hAfter.SegmentCount != 1 || hAfter.MemtableRows != 0 || hAfter.TotalSegmentRows != nRows {
+		t.Fatalf("expected SIGTERM flush to produce 1 segment with %d rows and 0 memtable rows, got %+v", nRows, hAfter)
+	}
+
+	qr, err := coord2.QueryDSL(`@all | service == "sigterm-svc"`, baseTS+1000*1_000_000_000)
+	if err != nil {
+		t.Fatalf("QueryDSL after SIGTERM restart failed: %v", err)
+	}
+	if qr.MatchedRows != nRows {
+		t.Fatalf("expected %d recovered rows after SIGTERM, got %d", nRows, qr.MatchedRows)
 	}
 }

@@ -25,13 +25,15 @@ kiba/
 │   ├── storage/     # .kseg v1 format, SIMD-BP256 codecs, SBBF bloom, dynamic shredder & zero-copy reader
 │   ├── query/       # Low-level granule-pruning scanner & dict-indexed group-by
 │   ├── shard/       # Durable WAL, hot SoA memtable, POSIX mmap segments, L0->L1 compaction & O(1) TTL
-│   ├── kql/         # Zig-style #soa lexer/AST, KPLN v1 binary query IR, IEEE-754 log sketch & executor
-│   ├── server/      # Multi-connection KIBA v1 framed binary TCP shard server (`kiba-engine serve`)
+│   ├── kql/         # Zig-style #soa lexer/AST, KPLN v1 binary IR, IEEE-754 log sketch & parallel executor
+│   ├── server/      # RW_Mutex KIBA v1 TCP shard server with auto-flush/compaction/TTL & graceful SIGTERM
 │   └── bench/       # 1M-row .kseg, on-disk shard & KQL/KPLN benchmark harness
-├── cmd/             # Go service entrypoints (`kiba-gateway` HTTP edge)
+├── cmd/             # Go service entrypoints (`kiba-gateway` HTTP/OTLP edge + Prometheus `/metrics`)
 ├── internal/
 │   ├── shard/       # Zero-alloc Jump Consistent Hash router
 │   ├── wire/        # KIBA v1 binary TCP client, KV encoder & sparse LogSketch merger
+│   ├── otlp/        # Zero-dependency OpenTelemetry OTLP/HTTP JSON decoder (`/v1/logs`, `/v1/traces`)
+│   ├── metrics/     # Zero-dependency atomic counters & Prometheus text exposition (`GET /metrics`)
 │   └── cluster/     # Distributed JumpHash ingest & lossless scatter-gather coordinator
 ├── pkg/
 │   └── kplan/       # Zero-dependency Go SDK builder for canonical KPLN v1 binary plans

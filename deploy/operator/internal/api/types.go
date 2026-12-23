@@ -31,6 +31,9 @@ type EngineSpec struct {
 	Image            string `json:"image,omitempty"`
 	ImagePullPolicy  string `json:"imagePullPolicy,omitempty"`
 	SyncMode         string `json:"syncMode,omitempty"`
+	FlushInterval    string `json:"flushInterval,omitempty"`
+	CompactThreshold int32  `json:"compactThreshold,omitempty"`
+	Retention        string `json:"retention,omitempty"`
 	StorageSize      string `json:"storageSize,omitempty"`
 	StorageClassName string `json:"storageClassName,omitempty"`
 	CPURequest       string `json:"cpuRequest,omitempty"`
@@ -90,6 +93,12 @@ func (c *KibaCluster) WithDefaults() KibaCluster {
 	}
 	if out.Spec.Engine.SyncMode == "" {
 		out.Spec.Engine.SyncMode = "flush"
+	}
+	if out.Spec.Engine.FlushInterval == "" {
+		out.Spec.Engine.FlushInterval = "30s"
+	}
+	if out.Spec.Engine.CompactThreshold == 0 {
+		out.Spec.Engine.CompactThreshold = 4
 	}
 	if out.Spec.Engine.StorageSize == "" {
 		out.Spec.Engine.StorageSize = "100Gi"

@@ -101,6 +101,17 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 
 	nonRoot := true
 	uid := int64(65532)
+	engineArgs := []string{
+		"--addr", fmt.Sprintf("0.0.0.0:%d", shardPort),
+		"--dir", "/var/lib/kiba",
+		"--sync", c.Spec.Engine.SyncMode,
+		"--flush-interval", c.Spec.Engine.FlushInterval,
+		"--compact-threshold", fmt.Sprintf("%d", c.Spec.Engine.CompactThreshold),
+	}
+	if c.Spec.Engine.Retention != "" {
+		engineArgs = append(engineArgs, "--retention", c.Spec.Engine.Retention)
+	}
+
 	sts := map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "StatefulSet",
@@ -118,6 +129,7 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": shardLabels},
 				"spec": map[string]any{
+					"terminationGracePeriodSeconds": int64(30),
 					"securityContext": map[string]any{
 						"runAsNonRoot": nonRoot,
 						"runAsUser":    uid,
@@ -133,11 +145,7 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 						"name":            "kiba-engine",
 						"image":           c.Spec.Engine.Image,
 						"imagePullPolicy": c.Spec.Engine.ImagePullPolicy,
-						"args": []string{
-							"--addr", fmt.Sprintf("0.0.0.0:%d", shardPort),
-							"--dir", "/var/lib/kiba",
-							"--sync", c.Spec.Engine.SyncMode,
-						},
+						"args":            engineArgs,
 						"ports": []map[string]any{{
 							"name":          "kiba-wire",
 							"containerPort": shardPort,
@@ -180,6 +188,11 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 
 	// 3. Reconcile Stateless Go Gateway Deployment wired to all shard DNS endpoints.
 	gwLabels := commonLabels(name, "gateway")
+	gwAnnotations := map[string]string{
+		"prometheus.io/scrape": "true",
+		"prometheus.io/port":   fmt.Sprintf("%d", c.Spec.Gateway.Port),
+		"prometheus.io/path":   "/metrics",
+	}
 	gwDeploy := map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
@@ -193,7 +206,10 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 			"replicas": c.Spec.Gateway.Replicas,
 			"selector": map[string]any{"matchLabels": gwLabels},
 			"template": map[string]any{
-				"metadata": map[string]any{"labels": gwLabels},
+				"metadata": map[string]any{
+					"labels":      gwLabels,
+					"annotations": gwAnnotations,
+				},
 				"spec": map[string]any{
 					"securityContext": map[string]any{
 						"runAsNonRoot": nonRoot,

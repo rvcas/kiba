@@ -1,0 +1,187 @@
+// Package metrics implements zero-dependency atomic gateway telemetry and
+// Prometheus text exposition (version 0.0.4) for Kiba gateway & shard nodes.
+package metrics
+
+import (
+	"fmt"
+	"io"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/rvcas/kiba/internal/wire"
+)
+
+const ContentType = "text/plain; version=0.0.4; charset=utf-8"
+
+// Registry tracks lock-free atomic counters for ingest and query traffic.
+type Registry struct {
+	ingestKibaEvents  atomic.Uint64
+	ingestOTLPLogs    atomic.Uint64
+	ingestOTLPTraces  atomic.Uint64
+	ingestKibaErrors  atomic.Uint64
+	ingestOTLPLogErr  atomic.Uint64
+	ingestOTLPTrErr   atomic.Uint64
+
+	queriesDSL        atomic.Uint64
+	queriesPlan       atomic.Uint64
+	queryDSLErrors    atomic.Uint64
+	queryPlanErrors   atomic.Uint64
+	queryDurationNS   atomic.Uint64
+	queryMatchedRows  atomic.Uint64
+	granulesPruned    atomic.Uint64
+	granulesScanned   atomic.Uint64
+}
+
+func NewRegistry() *Registry {
+	return &Registry{}
+}
+
+func (r *Registry) RecordIngest(protocol string, events uint64, err error) {
+	if r == nil {
+		return
+	}
+	if err != nil {
+		switch protocol {
+		case "otlp_logs":
+			r.ingestOTLPLogErr.Add(1)
+		case "otlp_traces":
+			r.ingestOTLPTrErr.Add(1)
+		default:
+			r.ingestKibaErrors.Add(1)
+		}
+		return
+	}
+	switch protocol {
+	case "otlp_logs":
+		r.ingestOTLPLogs.Add(events)
+	case "otlp_traces":
+		r.ingestOTLPTraces.Add(events)
+	default:
+		r.ingestKibaEvents.Add(events)
+	}
+}
+
+func (r *Registry) RecordQuery(queryType string, dur time.Duration, matched uint64, stats wire.ScanStats, err error) {
+	if r == nil {
+		return
+	}
+	if queryType == "plan" {
+		r.queriesPlan.Add(1)
+		if err != nil {
+			r.queryPlanErrors.Add(1)
+			return
+		}
+	} else {
+		r.queriesDSL.Add(1)
+		if err != nil {
+			r.queryDSLErrors.Add(1)
+			return
+		}
+	}
+	if dur > 0 {
+		r.queryDurationNS.Add(uint64(dur.Nanoseconds()))
+	}
+	r.queryMatchedRows.Add(matched)
+	r.granulesPruned.Add(uint64(stats.GranulesPruned))
+	r.granulesScanned.Add(uint64(stats.GranulesScanned))
+}
+
+func escapeLabel(v string) string {
+	v = strings.ReplaceAll(v, `\`, `\\`)
+	v = strings.ReplaceAll(v, `"`, `\"`)
+	v = strings.ReplaceAll(v, "\n", `\n`)
+	return v
+}
+
+// WritePrometheus writes all gateway counters and live per-shard gauges in Prometheus text format.
+func (r *Registry) WritePrometheus(w io.Writer, shards []wire.ShardHealth) {
+	var b strings.Builder
+	b.Grow(2048 + len(shards)*256)
+
+	b.WriteString("# HELP kiba_gateway_ingest_events_total Total observability events ingested by protocol.\n")
+	b.WriteString("# TYPE kiba_gateway_ingest_events_total counter\n")
+	fmt.Fprintf(&b, "kiba_gateway_ingest_events_total{protocol=\"kiba\"} %d\n", r.ingestKibaEvents.Load())
+	fmt.Fprintf(&b, "kiba_gateway_ingest_events_total{protocol=\"otlp_logs\"} %d\n", r.ingestOTLPLogs.Load())
+	fmt.Fprintf(&b, "kiba_gateway_ingest_events_total{protocol=\"otlp_traces\"} %d\n", r.ingestOTLPTraces.Load())
+
+	b.WriteString("# HELP kiba_gateway_ingest_errors_total Total failed ingest requests by protocol.\n")
+	b.WriteString("# TYPE kiba_gateway_ingest_errors_total counter\n")
+	fmt.Fprintf(&b, "kiba_gateway_ingest_errors_total{protocol=\"kiba\"} %d\n", r.ingestKibaErrors.Load())
+	fmt.Fprintf(&b, "kiba_gateway_ingest_errors_total{protocol=\"otlp_logs\"} %d\n", r.ingestOTLPLogErr.Load())
+	fmt.Fprintf(&b, "kiba_gateway_ingest_errors_total{protocol=\"otlp_traces\"} %d\n", r.ingestOTLPTrErr.Load())
+
+	dslCount := r.queriesDSL.Load()
+	planCount := r.queriesPlan.Load()
+	dslErr := r.queryDSLErrors.Load()
+	planErr := r.queryPlanErrors.Load()
+
+	b.WriteString("# HELP kiba_gateway_queries_total Total queries executed by input type.\n")
+	b.WriteString("# TYPE kiba_gateway_queries_total counter\n")
+	fmt.Fprintf(&b, "kiba_gateway_queries_total{type=\"dsl\"} %d\n", dslCount)
+	fmt.Fprintf(&b, "kiba_gateway_queries_total{type=\"plan\"} %d\n", planCount)
+
+	b.WriteString("# HELP kiba_gateway_query_errors_total Total failed queries by input type.\n")
+	b.WriteString("# TYPE kiba_gateway_query_errors_total counter\n")
+	fmt.Fprintf(&b, "kiba_gateway_query_errors_total{type=\"dsl\"} %d\n", dslErr)
+	fmt.Fprintf(&b, "kiba_gateway_query_errors_total{type=\"plan\"} %d\n", planErr)
+
+	okQueries := (dslCount - dslErr) + (planCount - planErr)
+	durSec := float64(r.queryDurationNS.Load()) / 1e9
+	b.WriteString("# HELP kiba_gateway_query_duration_seconds Total query execution duration in seconds.\n")
+	b.WriteString("# TYPE kiba_gateway_query_duration_seconds summary\n")
+	fmt.Fprintf(&b, "kiba_gateway_query_duration_seconds_sum %.9f\n", durSec)
+	fmt.Fprintf(&b, "kiba_gateway_query_duration_seconds_count %d\n", okQueries)
+
+	b.WriteString("# HELP kiba_gateway_query_matched_rows_total Total rows matched across executed queries.\n")
+	b.WriteString("# TYPE kiba_gateway_query_matched_rows_total counter\n")
+	fmt.Fprintf(&b, "kiba_gateway_query_matched_rows_total %d\n", r.queryMatchedRows.Load())
+
+	b.WriteString("# HELP kiba_gateway_query_granules_pruned_total Total .kseg granules pruned via min/max and Bloom filters.\n")
+	b.WriteString("# TYPE kiba_gateway_query_granules_pruned_total counter\n")
+	fmt.Fprintf(&b, "kiba_gateway_query_granules_pruned_total %d\n", r.granulesPruned.Load())
+
+	b.WriteString("# HELP kiba_gateway_query_granules_scanned_total Total .kseg granules scanned across queries.\n")
+	b.WriteString("# TYPE kiba_gateway_query_granules_scanned_total counter\n")
+	fmt.Fprintf(&b, "kiba_gateway_query_granules_scanned_total %d\n", r.granulesScanned.Load())
+
+	if len(shards) > 0 {
+		b.WriteString("# HELP kiba_shard_up Whether the Odin shard node responded to PING (1=up, 0=down).\n")
+		b.WriteString("# TYPE kiba_shard_up gauge\n")
+		for _, s := range shards {
+			up := 0
+			if s.Healthy {
+				up = 1
+			}
+			fmt.Fprintf(&b, "kiba_shard_up{shard=\"%s\"} %d\n", escapeLabel(s.Addr), up)
+		}
+
+		b.WriteString("# HELP kiba_shard_memtable_rows Active hot memtable rows buffered on the shard.\n")
+		b.WriteString("# TYPE kiba_shard_memtable_rows gauge\n")
+		for _, s := range shards {
+			fmt.Fprintf(&b, "kiba_shard_memtable_rows{shard=\"%s\"} %d\n", escapeLabel(s.Addr), s.MemtableRows)
+		}
+
+		b.WriteString("# HELP kiba_shard_segments Number of immutable .kseg segments on the shard by LSM level.\n")
+		b.WriteString("# TYPE kiba_shard_segments gauge\n")
+		for _, s := range shards {
+			lbl := escapeLabel(s.Addr)
+			fmt.Fprintf(&b, "kiba_shard_segments{shard=\"%s\",level=\"L0\"} %d\n", lbl, s.L0Count)
+			fmt.Fprintf(&b, "kiba_shard_segments{shard=\"%s\",level=\"L1\"} %d\n", lbl, s.L1Count)
+		}
+
+		b.WriteString("# HELP kiba_shard_rows Total rows stored in immutable .kseg segments on the shard.\n")
+		b.WriteString("# TYPE kiba_shard_rows gauge\n")
+		for _, s := range shards {
+			fmt.Fprintf(&b, "kiba_shard_rows{shard=\"%s\"} %d\n", escapeLabel(s.Addr), s.TotalSegmentRows)
+		}
+
+		b.WriteString("# HELP kiba_shard_disk_bytes Total bytes occupied by .kseg segments on the shard.\n")
+		b.WriteString("# TYPE kiba_shard_disk_bytes gauge\n")
+		for _, s := range shards {
+			fmt.Fprintf(&b, "kiba_shard_disk_bytes{shard=\"%s\"} %d\n", escapeLabel(s.Addr), s.TotalSegmentBytes)
+		}
+	}
+
+	_, _ = io.WriteString(w, b.String())
+}

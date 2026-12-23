@@ -14,24 +14,48 @@ import "storage"
 
 main :: proc() {
 	if len(os.args) >= 2 && os.args[1] == "serve" {
-		addr := "127.0.0.1:9100"
-		data_dir := "./data/shard-0"
-		smode := shard.Sync_Mode.Flush
+		cfg := server.Server_Config {
+			addr                 = "127.0.0.1:9100",
+			data_dir             = "./data/shard-0",
+			sync_mode            = .Flush,
+			flush_interval_ns    = 30 * 1_000_000_000, // 30s periodic memtable flush
+			compact_l0_threshold = 4,                  // auto-compact L0 -> L1 at 4 L0 segments
+			retention_ns         = 0,                  // disabled unless --retention is passed
+		}
 
 		i := 2
 		for i < len(os.args) {
 			arg := os.args[i]
 			if (arg == "--addr" || arg == "-addr") && i + 1 < len(os.args) {
-				addr = os.args[i + 1]
+				cfg.addr = os.args[i + 1]
 				i += 2
 			} else if (arg == "--dir" || arg == "-dir") && i + 1 < len(os.args) {
-				data_dir = os.args[i + 1]
+				cfg.data_dir = os.args[i + 1]
 				i += 2
 			} else if (arg == "--sync" || arg == "-sync") && i + 1 < len(os.args) {
 				switch os.args[i + 1] {
-				case "none":  smode = .None
-				case "flush": smode = .Flush
-				case "batch": smode = .Batch
+				case "none":  cfg.sync_mode = .None
+				case "flush": cfg.sync_mode = .Flush
+				case "batch": cfg.sync_mode = .Batch
+				}
+				i += 2
+			} else if (arg == "--flush-interval" || arg == "-flush-interval") && i + 1 < len(os.args) {
+				if os.args[i + 1] == "0" {
+					cfg.flush_interval_ns = 0
+				} else if ns, ok := kql.parse_duration_ns(os.args[i + 1]); ok && ns >= 0 {
+					cfg.flush_interval_ns = ns
+				}
+				i += 2
+			} else if (arg == "--compact-threshold" || arg == "-compact-threshold") && i + 1 < len(os.args) {
+				if v, ok := strconv.parse_u64(os.args[i + 1]); ok {
+					cfg.compact_l0_threshold = int(v)
+				}
+				i += 2
+			} else if (arg == "--retention" || arg == "-retention") && i + 1 < len(os.args) {
+				if os.args[i + 1] == "0" || os.args[i + 1] == "" {
+					cfg.retention_ns = 0
+				} else if ns, ok := kql.parse_duration_ns(os.args[i + 1]); ok && ns >= 0 {
+					cfg.retention_ns = ns
 				}
 				i += 2
 			} else {
@@ -39,7 +63,7 @@ main :: proc() {
 			}
 		}
 
-		if !server.run_shard_server(addr, data_dir, smode) {
+		if !server.run_shard_server(cfg) {
 			os.exit(1)
 		}
 		return

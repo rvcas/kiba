@@ -18,6 +18,9 @@ engine:
   shards: 3
   port: 9100
   syncMode: flush # none | flush | batch
+  flushInterval: "30s"
+  compactThreshold: 4
+  retention: "" # optional TTL window, e.g. "7d" or "30d"
   storage:
     storageClassName: ""
     size: 100Gi
