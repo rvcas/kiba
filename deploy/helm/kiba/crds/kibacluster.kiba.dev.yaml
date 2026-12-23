@@ -50,7 +50,7 @@ spec:
                 shards:
                   type: integer
                   minimum: 1
-                  maximum: 1024
+                  maximum: 64
                   description: Number of independent Odin storage shard Pods.
                 replicationFactor:
                   type: integer
@@ -137,6 +137,8 @@ spec:
                 readyGateways:
                   type: integer
                 rebalancedShards:
+                  type: integer
+                rebalancedReplicationFactor:
                   type: integer
                 lastRebalanceTime:
                   type: string

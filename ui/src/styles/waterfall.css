@@ -30,6 +30,11 @@
                 box-shadow: 0 0 0 3px var(--color-accent-soft);
             }
 
+            [data-slot='search-icon'] {
+                color: var(--color-ink-faint);
+                flex-shrink: 0;
+            }
+
             input {
                 flex: 1;
                 min-width: 0;
@@ -95,6 +100,11 @@
 
             &:hover {
                 border-color: var(--color-rule-strong);
+            }
+
+            &:focus-visible {
+                outline: 2px solid var(--color-accent);
+                outline-offset: 2px;
             }
 
             &[data-active] {
@@ -258,6 +268,12 @@
                 background: color-mix(in oklch, var(--color-accent-soft) 35%, var(--color-surface));
             }
 
+            &:focus-visible {
+                outline: 2px solid var(--color-accent);
+                outline-offset: -2px;
+                background: color-mix(in oklch, var(--color-accent-soft) 35%, var(--color-surface));
+            }
+
             &[data-selected] {
                 background: var(--color-accent-soft);
             }
@@ -294,6 +310,16 @@
                 background: var(--color-surface-raised);
                 color: var(--color-ink);
             }
+
+            &:focus-visible {
+                outline: 2px solid var(--color-accent);
+                outline-offset: 2px;
+            }
+        }
+
+        [data-slot='toggle-spacer'] {
+            width: 18px;
+            flex-shrink: 0;
         }
 
         [data-slot='span-label'] {
@@ -336,6 +362,15 @@
             background-size: 25% 100%;
         }
 
+        [data-slot='timeline-track'] {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            align-items: center;
+            min-height: 44px;
+        }
+
         [data-slot='bar'] {
             position: absolute;
             height: 18px;
@@ -358,9 +393,16 @@
             color: var(--color-ink-muted);
             white-space: nowrap;
 
-            &[data-inside] {
+            &[data-side='left'] {
                 left: auto;
                 right: calc(100% + 7px);
+            }
+
+            &[data-side='inside'] {
+                left: auto;
+                right: 6px;
+                color: var(--color-accent-ink);
+                font-weight: 600;
             }
         }
 
@@ -380,6 +422,16 @@
             &[data-tone='info'] {
                 background: var(--color-cyan);
             }
+        }
+
+        [data-slot='orphan-card'] {
+            display: flex;
+            flex-direction: column;
+            gap: calc(var(--spacing) * 3);
+            padding: calc(var(--spacing) * 4);
+            border: 1px solid var(--color-rule);
+            border-radius: var(--radius-lg);
+            background: var(--color-surface);
         }
     }
 }

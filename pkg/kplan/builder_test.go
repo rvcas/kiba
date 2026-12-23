@@ -59,3 +59,43 @@ func TestEncodeKPLNBinaryLayout(t *testing.T) {
 		t.Fatalf("expected limit=10, got %d", got)
 	}
 }
+
+func TestBuilderValidationErrors(t *testing.T) {
+	// Inverted time range.
+	if _, err := New().TimeRange(500, 100).Build(); err == nil {
+		t.Fatalf("expected error for inverted time range")
+	}
+	// Non-positive GroupByTime bucket.
+	if _, err := New().GroupByTime(0).Build(); err == nil {
+		t.Fatalf("expected error for zero GroupByTime bucket")
+	}
+	// Expression nesting exceeding depth limit.
+	deep := Exists("ts")
+	for i := 0; i < 70; i++ {
+		deep = Not(deep)
+	}
+	if _, err := New().Where(deep).Build(); err == nil {
+		t.Fatalf("expected error for expression depth > 64")
+	}
+	// Nil Rate predicate.
+	if _, err := New().Rate(nil, "err_pct").Build(); err == nil {
+		t.Fatalf("expected error for nil Rate predicate")
+	}
+	// Unknown sort alias in Top.
+	if _, err := New().GroupBy("service").Count().Top(5, "missing_alias").Build(); err == nil {
+		t.Fatalf("expected error for unknown sort alias")
+	}
+	// Filter on non-empty valid plan succeeds via Build().
+	b, err := New().Where(EqStr("service", "auth")).Count().Build()
+	if err != nil || len(b) < planHeaderSize {
+		t.Fatalf("expected valid Build(), got len=%d err=%v", len(b), err)
+	}
+	// GroupBy with invalid count > 255.
+	gb := New()
+	for i := 0; i < 256; i++ {
+		gb.GroupBy("k")
+	}
+	if _, err := gb.Build(); err == nil {
+		t.Fatalf("expected error for > 255 group-by columns")
+	}
+}

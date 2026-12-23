@@ -1,5 +1,5 @@
 import { Dialog } from '@base-ui/react/dialog';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 export interface PaletteAction {
     id: string;
@@ -20,6 +20,7 @@ export function CommandPalette({
 }) {
     const [query, setQuery] = useState('');
     const [activeIdx, setActiveIdx] = useState(0);
+    const activeItemRef = useRef<HTMLLIElement | null>(null);
 
     const filtered = useMemo(() => {
         const q = query.trim().toLowerCase();
@@ -40,6 +41,12 @@ export function CommandPalette({
         if (!open) setQuery('');
     }, [open]);
 
+    useEffect(() => {
+        if (open) {
+            activeItemRef.current?.scrollIntoView({ block: 'nearest' });
+        }
+    }, [activeIdx, open]);
+
     const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
         if (e.key === 'ArrowDown') {
             e.preventDefault();
@@ -55,27 +62,38 @@ export function CommandPalette({
         }
     };
 
+    const activeItem = filtered[activeIdx];
+
     return (
         <Dialog.Root open={open} onOpenChange={onOpenChange}>
             <Dialog.Portal>
                 <Dialog.Backdrop data-component="backdrop" />
                 <Dialog.Popup data-component="palette">
+                    <Dialog.Title className="sr-only">Command Palette</Dialog.Title>
                     <input
                         data-slot="query"
                         autoFocus
+                        role="combobox"
+                        aria-expanded={open}
+                        aria-controls="kiba-palette-list"
+                        aria-activedescendant={activeItem ? `palette-opt-${activeItem.id}` : undefined}
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
                         onKeyDown={handleKeyDown}
                         placeholder="Jump to view, run KQL preset, switch window, or seed demo traffic…"
                         aria-label="Command palette"
                     />
-                    <ul data-slot="results">
+                    <ul id="kiba-palette-list" role="listbox" data-slot="results">
                         {filtered.length === 0 ? (
-                            <li style={{ color: 'var(--color-ink-muted)', cursor: 'default' }}>No matching commands</li>
+                            <li data-slot="empty-option">No matching commands</li>
                         ) : (
                             filtered.map((item, idx) => (
                                 <li
                                     key={item.id}
+                                    id={`palette-opt-${item.id}`}
+                                    ref={idx === activeIdx ? activeItemRef : null}
+                                    role="option"
+                                    aria-selected={idx === activeIdx}
                                     data-active={idx === activeIdx || undefined}
                                     onMouseEnter={() => setActiveIdx(idx)}
                                     onClick={() => {

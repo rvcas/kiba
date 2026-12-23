@@ -3,8 +3,10 @@
 package cluster
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -15,11 +17,17 @@ import (
 	"github.com/rvcas/kiba/pkg/kplan"
 )
 
+const (
+	maxIngestChunkBytes = 16 * 1024 * 1024
+	maxExportChunkRows  = uint32(50_000)
+)
+
 // Coordinator fans out writes via 64 virtual buckets (with replication factor RF)
 // and scatter-gathers KPLN/DSL queries across shards with automatic replica failover.
 type Coordinator struct {
 	clients []*wire.ShardClient
 	ring    *shard.Ring
+	rebalMu sync.Mutex
 }
 
 func NewCoordinator(shardAddrs []string, timeout time.Duration) (*Coordinator, error) {
@@ -52,13 +60,23 @@ func (c *Coordinator) Ring() *shard.Ring      { return c.ring }
 
 // Health pings every shard in parallel and returns per-shard health + storage telemetry.
 func (c *Coordinator) Health() []wire.ShardHealth {
+	return c.HealthWithTimeout(0)
+}
+
+// HealthWithTimeout pings every shard in parallel with a bounded per-shard timeout.
+func (c *Coordinator) HealthWithTimeout(d time.Duration) []wire.ShardHealth {
 	out := make([]wire.ShardHealth, len(c.clients))
 	var wg sync.WaitGroup
 	for i, cl := range c.clients {
 		wg.Add(1)
 		go func(idx int, client *wire.ShardClient) {
 			defer wg.Done()
-			h, _ := client.Ping()
+			var h wire.ShardHealth
+			if d > 0 {
+				h, _ = client.PingWithTimeout(d)
+			} else {
+				h, _ = client.Ping()
+			}
 			out[idx] = h
 		}(i, cl)
 	}
@@ -74,6 +92,50 @@ type IngestResult struct {
 	ReplicationFactor int      `json:"replication_factor"`
 	PerShard          []uint32 `json:"per_shard"`
 	DegradedShards    []string `json:"degraded_shards,omitempty"`
+}
+
+// ingestEventsChunked sends events to client in frames <= maxIngestChunkBytes so large bursts
+// never trip the wire frame limit.
+func ingestEventsChunked(client *wire.ShardClient, events []wire.IngestEvent) (uint32, error) {
+	if len(events) == 0 {
+		return 0, nil
+	}
+	const rowHeaderSize = 48
+	var total uint32
+	chunkStart := 0
+	chunkBytes := 4
+	for i := range events {
+		rowEst := rowHeaderSize + 2
+		for k, v := range events[i].Attrs {
+			rowEst += 2 + len(k) + 1
+			switch tv := v.(type) {
+			case nil:
+			case bool:
+				rowEst++
+			case int, int64, float64:
+				rowEst += 8
+			case string:
+				rowEst += 4 + len(tv)
+			default:
+				rowEst += 4 + len(fmt.Sprint(tv))
+			}
+		}
+		if i > chunkStart && chunkBytes+rowEst > maxIngestChunkBytes {
+			w, err := client.IngestBatch(events[chunkStart:i])
+			if err != nil {
+				return total, err
+			}
+			total += w
+			chunkStart = i
+			chunkBytes = 4
+		}
+		chunkBytes += rowEst
+	}
+	w, err := client.IngestBatch(events[chunkStart:])
+	if err != nil {
+		return total, err
+	}
+	return total + w, nil
 }
 
 // Ingest partitions events across 64 virtual buckets and streams INGEST_BATCH frames
@@ -109,7 +171,7 @@ func (c *Coordinator) Ingest(events []wire.IngestEvent) (*IngestResult, error) {
 		wg.Add(1)
 		go func(idx int, evs []wire.IngestEvent) {
 			defer wg.Done()
-			written, err := c.clients[idx].IngestBatch(evs)
+			written, err := ingestEventsChunked(c.clients[idx], evs)
 			if err != nil {
 				errs[idx] = fmt.Errorf("shard %s: %w", c.clients[idx].Addr(), err)
 				return
@@ -150,9 +212,11 @@ func (c *Coordinator) Ingest(events []wire.IngestEvent) (*IngestResult, error) {
 }
 
 // FlushAll flushes every reachable shard's active memtable to an immutable .kseg segment in parallel.
-// When RF > 1, tolerates failed replicas as long as at least one shard flushes cleanly.
+// When RF > 1, requires every virtual bucket to have at least WriteQuorum() flushed replicas.
 func (c *Coordinator) FlushAll() error {
-	errs := make([]error, len(c.clients))
+	n := len(c.clients)
+	errs := make([]error, n)
+	okNodes := make([]bool, n)
 	var wg sync.WaitGroup
 	for i, cl := range c.clients {
 		wg.Add(1)
@@ -160,25 +224,36 @@ func (c *Coordinator) FlushAll() error {
 			defer wg.Done()
 			if err := client.Flush(); err != nil {
 				errs[idx] = fmt.Errorf("shard %s: %w", client.Addr(), err)
+				return
 			}
+			okNodes[idx] = true
 		}(i, cl)
 	}
 	wg.Wait()
 
-	okCount := 0
-	var firstErr error
-	for _, err := range errs {
-		if err == nil {
-			okCount++
-		} else if firstErr == nil {
-			firstErr = err
+	if c.ring.ReplicationFactor() == 1 {
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	if c.ring.ReplicationFactor() == 1 && firstErr != nil {
-		return firstErr
-	}
-	if okCount == 0 && firstErr != nil {
-		return firstErr
+
+	quorum := c.ring.WriteQuorum()
+	for vb := 0; vb < shard.NumVBuckets; vb++ {
+		flushed := 0
+		var firstErr error
+		for _, nodeIdx := range c.ring.Replicas(uint8(vb)) {
+			if okNodes[nodeIdx] {
+				flushed++
+			} else if firstErr == nil && errs[nodeIdx] != nil {
+				firstErr = errs[nodeIdx]
+			}
+		}
+		if flushed < quorum {
+			return fmt.Errorf("flush quorum (%d) not met for vbucket %d (flushed=%d): %w", quorum, vb, flushed, firstErr)
+		}
 	}
 	return nil
 }
@@ -218,18 +293,81 @@ type RebalanceResult struct {
 	RowsPruned     uint64 `json:"rows_pruned"`
 }
 
-// Rebalance performs online virtual-bucket migration (for scale-out N -> N+k) and
-// anti-entropy replica repair (for RF > 1 after node recovery):
-//  1. Flushes all shards so data is persisted in immutable .kseg segments.
-//  2. Inspects [64]uint64 per-vbucket row counts on every shard.
-//  3. Streams missing vbuckets from healthy holders to new/repaired owners via binary EXPORT -> INGEST.
-//  4. Prunes excess non-owned vbuckets from old owners only after all copies are durable.
+// DrainResult reports telemetry from draining departing shards prior to scale-down.
+type DrainResult struct {
+	Status       string `json:"status"`
+	TargetShards int    `json:"target_shards"`
+	RowsCopied   uint64 `json:"rows_copied"`
+	RowsPruned   uint64 `json:"rows_pruned"`
+}
+
+func streamVBucketsChunked(src, dst *wire.ShardClient, mask uint64) (uint64, error) {
+	if mask == 0 {
+		return 0, nil
+	}
+	var skip uint64
+	var totalCopied uint64
+	for {
+		rawBatch, hasMore, err := src.ExportVBucketsChunk(mask, skip, maxIngestChunkBytes, maxExportChunkRows)
+		if err != nil {
+			return totalCopied, fmt.Errorf("export vbuckets from %s (skip=%d): %w", src.Addr(), skip, err)
+		}
+		if len(rawBatch) < 4 {
+			return totalCopied, fmt.Errorf("malformed export chunk from %s", src.Addr())
+		}
+		chunkRows := binary.LittleEndian.Uint32(rawBatch[0:4])
+		if chunkRows == 0 {
+			break
+		}
+		written, err := dst.IngestRawBatch(rawBatch)
+		if err != nil {
+			return totalCopied, fmt.Errorf("import vbuckets into %s: %w", dst.Addr(), err)
+		}
+		totalCopied += uint64(written)
+		skip += uint64(chunkRows)
+		if !hasMore {
+			break
+		}
+	}
+	return totalCopied, nil
+}
+
+func canonicalReplica(vb uint8, owners []int, digests [][shard.NumVBuckets]wire.VBucketDigest) int {
+	best := owners[0]
+	bd := digests[best][vb]
+	for _, idx := range owners[1:] {
+		d := digests[idx][vb]
+		if d.RowCount > bd.RowCount || (d.RowCount == bd.RowCount && d.MaxTSNS > bd.MaxTSNS) {
+			best = idx
+			bd = d
+		}
+	}
+	return best
+}
+
+func digestBetter(a, b wire.VBucketDigest) bool {
+	if a.RowCount != b.RowCount {
+		return a.RowCount > b.RowCount
+	}
+	return a.MaxTSNS > b.MaxTSNS
+}
+
+// Rebalance performs single-flight online virtual-bucket migration (for scale-out N -> N+k)
+// and digest-driven anti-entropy replica repair (for RF > 1 after node recovery or live writes):
+//  1. Flushes all shards and fetches per-vbucket anti-entropy digests.
+//  2. Migrates non-owner rows to desired owners via paginated ExportVBucketsChunk -> IngestRawBatch,
+//     handling live writes on destination owners cleanly and marking only verified vbuckets safe to prune.
+//  3. Repairs divergent RF > 1 owner replicas by pruning stale vbucket copies before streaming canonical data.
+//  4. Safely prunes non-owned vbuckets whose desired owners are verified durable.
 func (c *Coordinator) Rebalance() (*RebalanceResult, error) {
+	c.rebalMu.Lock()
+	defer c.rebalMu.Unlock()
+
 	n := len(c.clients)
 	res := &RebalanceResult{Status: "rebalanced"}
 
-	// Require all configured shards to be online before rebalancing ownership.
-	counts := make([][shard.NumVBuckets]uint64, n)
+	// Step 1: Flush all shards and gather [64]VBucketDigest summaries.
+	digests := make([][shard.NumVBuckets]wire.VBucketDigest, n)
 	errs := make([]error, n)
 	var wg sync.WaitGroup
 	for i, cl := range c.clients {
@@ -240,16 +378,15 @@ func (c *Coordinator) Rebalance() (*RebalanceResult, error) {
 				errs[idx] = fmt.Errorf("flush shard %s: %w", client.Addr(), err)
 				return
 			}
-			vc, err := client.VBucketCounts()
+			vd, err := client.VBucketDigests()
 			if err != nil {
-				errs[idx] = fmt.Errorf("vbucket counts shard %s: %w", client.Addr(), err)
+				errs[idx] = fmt.Errorf("vbucket digests shard %s: %w", client.Addr(), err)
 				return
 			}
-			counts[idx] = vc
+			digests[idx] = vd
 		}(i, cl)
 	}
 	wg.Wait()
-
 	for _, err := range errs {
 		if err != nil {
 			return nil, err
@@ -257,51 +394,71 @@ func (c *Coordinator) Rebalance() (*RebalanceResult, error) {
 	}
 	res.ShardsOnline = n
 
-	// Plan (src -> dst) copy bitmasks for every vbucket missing from a desired owner.
+	// Step 2: Non-owner -> desired owner migration (handles scale-out and live writes on dst).
+	var safeToPruneMask uint64
 	copyMasks := make([][]uint64, n)
 	for i := range copyMasks {
 		copyMasks[i] = make([]uint64, n)
 	}
 
 	for vb := 0; vb < shard.NumVBuckets; vb++ {
-		// Find the richest existing holder of this vbucket across the cluster.
-		srcIdx := -1
-		var maxRows uint64
+		owners := c.ring.Replicas(uint8(vb))
+		isOwner := make([]bool, n)
+		for _, o := range owners {
+			isOwner[o] = true
+		}
+
+		// Find richest non-owner holding rows for vb.
+		nonOwnerSrc := -1
+		var bestNonOwner wire.VBucketDigest
 		for s := 0; s < n; s++ {
-			if counts[s][vb] > maxRows {
-				maxRows = counts[s][vb]
-				srcIdx = s
+			if isOwner[s] || digests[s][vb].RowCount == 0 {
+				continue
+			}
+			if nonOwnerSrc < 0 || digestBetter(digests[s][vb], bestNonOwner) {
+				nonOwnerSrc = s
+				bestNonOwner = digests[s][vb]
 			}
 		}
-		if srcIdx < 0 || maxRows == 0 {
+		if nonOwnerSrc < 0 {
+			safeToPruneMask |= uint64(1) << uint(vb)
 			continue
 		}
 
-		for _, dstIdx := range c.ring.Replicas(uint8(vb)) {
-			if counts[dstIdx][vb] == 0 {
-				copyMasks[srcIdx][dstIdx] |= uint64(1) << uint(vb)
+		// If any desired owner already holds the exact digest (idempotent retry) or a strict
+		// superset (e.g. RF=2 scale-out where old owner received live writes while non-owner only
+		// holds historical rows), skip Step 2 and let Step 3 replicate the canonical owner cleanly.
+		ownerHasSuperset := false
+		for _, dstIdx := range owners {
+			dd := digests[dstIdx][vb]
+			if dd == bestNonOwner || (dd.RowCount > bestNonOwner.RowCount && dd.MaxTSNS >= bestNonOwner.MaxTSNS) {
+				ownerHasSuperset = true
+				break
+			}
+		}
+		if !ownerHasSuperset {
+			for _, dstIdx := range owners {
+				copyMasks[nonOwnerSrc][dstIdx] |= uint64(1) << uint(vb)
 				res.VBucketsCopied++
 			}
 		}
+		safeToPruneMask |= uint64(1) << uint(vb)
 	}
 
-	// Stream each (src -> dst) vbucket batch directly in raw binary wire format and flush dst.
 	flushedDst := make([]bool, n)
+	var failedMigrateMask uint64
 	for src := 0; src < n; src++ {
 		for dst := 0; dst < n; dst++ {
 			mask := copyMasks[src][dst]
 			if mask == 0 {
 				continue
 			}
-			rawBatch, err := c.clients[src].ExportVBuckets(mask)
+			copied, err := streamVBucketsChunked(c.clients[src], c.clients[dst], mask)
 			if err != nil {
-				return nil, fmt.Errorf("export vbuckets from %s: %w", c.clients[src].Addr(), err)
+				failedMigrateMask |= mask
+				return nil, err
 			}
-			written, err := c.clients[dst].IngestRawBatch(rawBatch)
-			if err != nil {
-				return nil, fmt.Errorf("import vbuckets into %s: %w", c.clients[dst].Addr(), err)
-			}
-			res.RowsCopied += uint64(written)
+			res.RowsCopied += copied
 			flushedDst[dst] = true
 		}
 	}
@@ -312,13 +469,101 @@ func (c *Coordinator) Rebalance() (*RebalanceResult, error) {
 			}
 		}
 	}
+	safeToPruneMask &^= failedMigrateMask
 
-	// Only after every desired owner has durable copies, prune non-owned vbuckets from old owners.
+	// Refresh digests if Step 2 wrote anything so Step 3 operates on exact post-migration state.
+	anyMigrated := false
+	for _, nf := range flushedDst {
+		if nf {
+			anyMigrated = true
+			break
+		}
+	}
+	if anyMigrated {
+		for i, cl := range c.clients {
+			vd, err := cl.VBucketDigests()
+			if err != nil {
+				return nil, fmt.Errorf("refresh vbucket digests on %s: %w", cl.Addr(), err)
+			}
+			digests[i] = vd
+		}
+	}
+
+	// Step 3: Desired-owner <-> desired-owner anti-entropy repair (RF > 1).
+	if c.ring.ReplicationFactor() > 1 {
+		repairCopy := make([][]uint64, n)
+		stalePrune := make([]uint64, n)
+		for i := range repairCopy {
+			repairCopy[i] = make([]uint64, n)
+		}
+
+		for vb := 0; vb < shard.NumVBuckets; vb++ {
+			owners := c.ring.Replicas(uint8(vb))
+			if len(owners) < 2 {
+				continue
+			}
+			canon := canonicalReplica(uint8(vb), owners, digests)
+			cd := digests[canon][vb]
+			if cd.RowCount == 0 {
+				continue
+			}
+			for _, rep := range owners {
+				if rep == canon {
+					continue
+				}
+				rd := digests[rep][vb]
+				if rd == cd {
+					continue
+				}
+				if rd.RowCount > 0 {
+					stalePrune[rep] |= uint64(1) << uint(vb)
+				}
+				repairCopy[canon][rep] |= uint64(1) << uint(vb)
+				res.VBucketsCopied++
+			}
+		}
+
+		// Prune stale divergent vbuckets on lagging replicas before streaming canonical data.
+		for rep, staleMask := range stalePrune {
+			if staleMask == 0 {
+				continue
+			}
+			keepMask := ^staleMask
+			if _, err := c.clients[rep].PruneVBuckets(keepMask); err != nil {
+				return nil, fmt.Errorf("prune stale vbuckets on %s: %w", c.clients[rep].Addr(), err)
+			}
+		}
+
+		flushedRep := make([]bool, n)
+		for src := 0; src < n; src++ {
+			for dst := 0; dst < n; dst++ {
+				mask := repairCopy[src][dst]
+				if mask == 0 {
+					continue
+				}
+				copied, err := streamVBucketsChunked(c.clients[src], c.clients[dst], mask)
+				if err != nil {
+					return nil, err
+				}
+				res.RowsCopied += copied
+				flushedRep[dst] = true
+			}
+		}
+		for dst, needFlush := range flushedRep {
+			if needFlush {
+				if err := c.clients[dst].Flush(); err != nil {
+					return nil, fmt.Errorf("flush repaired vbuckets on %s: %w", c.clients[dst].Addr(), err)
+				}
+			}
+		}
+	}
+
+	// Step 4: Safe prune — never drop unverified vbuckets outside safeToPruneMask.
 	for node := 0; node < n; node++ {
-		keepMask := c.ring.OwnedMask(node)
+		keepMask := c.ring.OwnedMask(node) | ^safeToPruneMask
 		hasExcess := false
 		for vb := 0; vb < shard.NumVBuckets; vb++ {
-			if (keepMask&(uint64(1)<<uint(vb))) == 0 && counts[node][vb] > 0 {
+			if (keepMask&(uint64(1)<<uint(vb))) == 0 && digests[node][vb].RowCount > 0 {
 				hasExcess = true
 				break
 			}
@@ -331,6 +576,190 @@ func (c *Coordinator) Rebalance() (*RebalanceResult, error) {
 			return nil, fmt.Errorf("prune vbuckets on %s: %w", c.clients[node].Addr(), err)
 		}
 		res.RowsPruned += pruned
+	}
+
+	return res, nil
+}
+
+// Drain copies all data owned by departing shards [targetShards..N) onto targetRing
+// ([0..targetShards) with RF = min(currentRF, targetShards)), flushes destination shards,
+// verifies digests match, and prunes the departing shards cleanly for zero-data-loss scale-down.
+func (c *Coordinator) Drain(targetShards int) (*DrainResult, error) {
+	c.rebalMu.Lock()
+	defer c.rebalMu.Unlock()
+
+	n := len(c.clients)
+	if targetShards < 1 || targetShards >= n {
+		return nil, fmt.Errorf("invalid target_shards %d (must be between 1 and %d)", targetShards, n-1)
+	}
+
+	targetRF := c.ring.ReplicationFactor()
+	if targetRF > targetShards {
+		targetRF = targetShards
+	}
+	targetRing := shard.NewRing(targetShards, targetRF)
+
+	res := &DrainResult{
+		Status:       "drained",
+		TargetShards: targetShards,
+	}
+
+	digests := make([][shard.NumVBuckets]wire.VBucketDigest, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i, cl := range c.clients {
+		wg.Add(1)
+		go func(idx int, client *wire.ShardClient) {
+			defer wg.Done()
+			if err := client.Flush(); err != nil {
+				errs[idx] = fmt.Errorf("flush shard %s: %w", client.Addr(), err)
+				return
+			}
+			vd, err := client.VBucketDigests()
+			if err != nil {
+				errs[idx] = fmt.Errorf("vbucket digests shard %s: %w", client.Addr(), err)
+				return
+			}
+			digests[idx] = vd
+		}(i, cl)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Plan copies for every non-empty vbucket on all shards (both departing and surviving nodes
+	// whose ownership shifts under targetRing).
+	copyMasks := make([][]uint64, n)
+	for i := range copyMasks {
+		copyMasks[i] = make([]uint64, targetShards)
+	}
+	for vb := 0; vb < shard.NumVBuckets; vb++ {
+		srcIdx := -1
+		var best wire.VBucketDigest
+		for s := 0; s < n; s++ {
+			if digests[s][vb].RowCount == 0 {
+				continue
+			}
+			if srcIdx < 0 || digestBetter(digests[s][vb], best) {
+				srcIdx = s
+				best = digests[s][vb]
+			}
+		}
+		if srcIdx < 0 {
+			continue
+		}
+		for _, dstIdx := range targetRing.Replicas(uint8(vb)) {
+			if digests[dstIdx][vb] == best {
+				continue
+			}
+			copyMasks[srcIdx][dstIdx] |= uint64(1) << uint(vb)
+		}
+	}
+
+	flushedDst := make([]bool, targetShards)
+	staleDst := make([]uint64, targetShards)
+	for src := 0; src < n; src++ {
+		for dst := 0; dst < targetShards; dst++ {
+			mask := copyMasks[src][dst]
+			if mask == 0 {
+				continue
+			}
+			for vb := 0; vb < shard.NumVBuckets; vb++ {
+				if (mask&(uint64(1)<<uint(vb))) != 0 && digests[dst][vb].RowCount > 0 {
+					staleDst[dst] |= uint64(1) << uint(vb)
+				}
+			}
+		}
+	}
+	for dst, sm := range staleDst {
+		if sm != 0 {
+			if _, err := c.clients[dst].PruneVBuckets(^sm); err != nil {
+				return nil, fmt.Errorf("prune stale vbuckets on %s during drain: %w", c.clients[dst].Addr(), err)
+			}
+		}
+	}
+
+	for src := 0; src < n; src++ {
+		for dst := 0; dst < targetShards; dst++ {
+			mask := copyMasks[src][dst]
+			if mask == 0 {
+				continue
+			}
+			copied, err := streamVBucketsChunked(c.clients[src], c.clients[dst], mask)
+			if err != nil {
+				return nil, err
+			}
+			res.RowsCopied += copied
+			flushedDst[dst] = true
+		}
+	}
+	for dst, needFlush := range flushedDst {
+		if needFlush {
+			if err := c.clients[dst].Flush(); err != nil {
+				return nil, fmt.Errorf("flush drained vbuckets on %s: %w", c.clients[dst].Addr(), err)
+			}
+		}
+	}
+
+	// Verify target shards hold matching digests before pruning departing shards.
+	postDigests := make([][shard.NumVBuckets]wire.VBucketDigest, targetShards)
+	for dst := 0; dst < targetShards; dst++ {
+		vd, err := c.clients[dst].VBucketDigests()
+		if err != nil {
+			return nil, fmt.Errorf("verify digests on %s: %w", c.clients[dst].Addr(), err)
+		}
+		postDigests[dst] = vd
+	}
+	for vb := 0; vb < shard.NumVBuckets; vb++ {
+		var want wire.VBucketDigest
+		found := false
+		for s := 0; s < n; s++ {
+			if digests[s][vb].RowCount == 0 {
+				continue
+			}
+			if !found || digestBetter(digests[s][vb], want) {
+				want = digests[s][vb]
+				found = true
+			}
+		}
+		if !found {
+			continue
+		}
+		for _, dst := range targetRing.Replicas(uint8(vb)) {
+			if postDigests[dst][vb] != want {
+				return nil, fmt.Errorf("drain digest mismatch for vbucket %d on shard %s (want rows=%d, got rows=%d)",
+					vb, c.clients[dst].Addr(), want.RowCount, postDigests[dst][vb].RowCount)
+			}
+		}
+	}
+
+	// Prune departing shards (keepMask = 0) and excess non-owned vbuckets on surviving shards.
+	for node := targetShards; node < n; node++ {
+		pruned, err := c.clients[node].PruneVBuckets(0)
+		if err != nil {
+			return nil, fmt.Errorf("prune departing shard %s: %w", c.clients[node].Addr(), err)
+		}
+		res.RowsPruned += pruned
+	}
+	for node := 0; node < targetShards; node++ {
+		keepMask := targetRing.OwnedMask(node)
+		hasExcess := false
+		for vb := 0; vb < shard.NumVBuckets; vb++ {
+			if (keepMask&(uint64(1)<<uint(vb))) == 0 && postDigests[node][vb].RowCount > 0 {
+				hasExcess = true
+				break
+			}
+		}
+		if hasExcess {
+			pruned, err := c.clients[node].PruneVBuckets(keepMask)
+			if err != nil {
+				return nil, fmt.Errorf("prune non-owned vbuckets on surviving shard %s: %w", c.clients[node].Addr(), err)
+			}
+			res.RowsPruned += pruned
+		}
 	}
 
 	return res, nil
@@ -368,6 +797,11 @@ func (c *Coordinator) QueryDSL(dsl string, nowNS int64) (*QueryResponse, error) 
 	})
 }
 
+func isServerErr(err error) bool {
+	var se *wire.ServerError
+	return errors.As(err, &se)
+}
+
 func (c *Coordinator) scatterGather(fn func(*wire.ShardClient, uint64) (*wire.PartialResult, error)) (*QueryResponse, error) {
 	n := len(c.clients)
 	rf := c.ring.ReplicationFactor()
@@ -399,7 +833,6 @@ func (c *Coordinator) scatterGather(fn func(*wire.ShardClient, uint64) (*wire.Pa
 	}
 
 	// RF > 1 optimistic primary scatter-gather with automatic replica failover:
-	// Phase 1: Query each shard for ONLY its disjoint primary virtual buckets (1 RTT, zero double counting!).
 	allHealthy := make([]bool, n)
 	for i := range allHealthy {
 		allHealthy[i] = true
@@ -409,8 +842,8 @@ func (c *Coordinator) scatterGather(fn func(*wire.ShardClient, uint64) (*wire.Pa
 		return nil, err
 	}
 
-	partials := make([]*wire.PartialResult, 0, n)
 	phase1Partials := make([]*wire.PartialResult, n)
+	queried := make([]bool, n)
 	healthy := make([]bool, n)
 	errs := make([]error, n)
 
@@ -418,9 +851,9 @@ func (c *Coordinator) scatterGather(fn func(*wire.ShardClient, uint64) (*wire.Pa
 	for i, cl := range c.clients {
 		mask := primaryMasks[i]
 		if mask == 0 {
-			healthy[i] = true
 			continue
 		}
+		queried[i] = true
 		wg.Add(1)
 		go func(idx int, client *wire.ShardClient, m uint64) {
 			defer wg.Done()
@@ -435,35 +868,44 @@ func (c *Coordinator) scatterGather(fn func(*wire.ShardClient, uint64) (*wire.Pa
 	}
 	wg.Wait()
 
+	// Fail fast if ANY shard returned a server-side query/plan error (e.g. KQL syntax error).
 	anyFailed := false
+	var firstErr error
 	for i := 0; i < n; i++ {
 		if errs[i] != nil {
+			if isServerErr(errs[i]) {
+				return nil, errs[i]
+			}
 			anyFailed = true
-		} else if phase1Partials[i] != nil {
+			if firstErr == nil {
+				firstErr = errs[i]
+			}
+		}
+	}
+
+	// Build candidate availability slice: failed queried shards are marked unhealthy;
+	// unqueried mask-0 shards remain eligible for Phase 2 failover.
+	avail := make([]bool, n)
+	for i := 0; i < n; i++ {
+		avail[i] = !queried[i] || healthy[i]
+	}
+
+	partials := make([]*wire.PartialResult, 0, n)
+	shardSeen := make([]bool, n)
+	segTotalsSeen := make([]bool, n)
+	for i := 0; i < n; i++ {
+		if phase1Partials[i] != nil {
 			partials = append(partials, phase1Partials[i])
+			shardSeen[i] = true
+			segTotalsSeen[i] = true
 		}
 	}
 	if !anyFailed {
 		return MergePartials(partials), nil
 	}
 
-	// Phase 2: One or more primary shards failed -> reassign their virtual buckets to healthy replicas!
-	// If every shard returned a server-side query error (e.g. KQL syntax error), surface it directly.
-	var firstErr error
-	allFailed := true
-	for i := 0; i < n; i++ {
-		if errs[i] != nil && firstErr == nil {
-			firstErr = errs[i]
-		}
-		if healthy[i] {
-			allFailed = false
-		}
-	}
-	if allFailed && firstErr != nil && strings.Contains(firstErr.Error(), "kiba server error:") {
-		return nil, firstErr
-	}
-
-	failoverMasks, ferr := c.ring.ReadMasks(healthy)
+	// Phase 2: Reassign failed shards' virtual buckets to available replicas.
+	failoverMasks, ferr := c.ring.ReadMasks(avail)
 	if ferr != nil {
 		if firstErr != nil {
 			return nil, fmt.Errorf("%w (shard error: %v)", ferr, firstErr)
@@ -495,14 +937,52 @@ func (c *Coordinator) scatterGather(fn func(*wire.ShardClient, uint64) (*wire.Pa
 		if extraErrs[i] != nil {
 			return nil, extraErrs[i]
 		}
+	}
+
+	// Deduplicate ShardsQueried and per-shard SegmentsTotal/GranulesTotal when a shard answered both Phase 1 & 2.
+	uniqueShards := 0
+	for i := 0; i < n; i++ {
+		if shardSeen[i] || extraPartials[i] != nil {
+			uniqueShards++
+		}
+	}
+	var dedupSegTotal, dedupGranTotal uint32
+	for i := 0; i < n; i++ {
+		if phase1Partials[i] != nil {
+			dedupSegTotal += phase1Partials[i].Stats.SegmentsTotal
+			dedupGranTotal += phase1Partials[i].Stats.GranulesTotal
+		} else if extraPartials[i] != nil && !segTotalsSeen[i] {
+			dedupSegTotal += extraPartials[i].Stats.SegmentsTotal
+			dedupGranTotal += extraPartials[i].Stats.GranulesTotal
+		}
 		if extraPartials[i] != nil {
-			partials = append(partials, extraPartials[i])
+			cp := *extraPartials[i]
+			if segTotalsSeen[i] {
+				cp.Stats.SegmentsTotal = 0
+				cp.Stats.GranulesTotal = 0
+				cp.Stats.MemtableRowsScanned = 0
+			}
+			partials = append(partials, &cp)
 		}
 	}
 
 	resp := MergePartials(partials)
+	resp.ShardsQueried = uniqueShards
+	resp.Stats.SegmentsTotal = dedupSegTotal
+	resp.Stats.GranulesTotal = dedupGranTotal
 	resp.FailoverUsed = true
 	return resp, nil
+}
+
+func encodeCompositeKey(parts []string) string {
+	var b strings.Builder
+	var lb [4]byte
+	for _, p := range parts {
+		binary.LittleEndian.PutUint32(lb[:], uint32(len(p)))
+		b.Write(lb[:])
+		b.WriteString(p)
+	}
+	return b.String()
 }
 
 // MergePartials losslessly combines per-shard partial results (exact sums/avgs, merged LogSketch
@@ -552,7 +1032,7 @@ func MergePartials(partials []*wire.PartialResult) *QueryResponse {
 
 		for _, p := range partials {
 			for _, g := range p.Groups {
-				comp := strings.Join(g.Keys, "\x1f")
+				comp := encodeCompositeKey(g.Keys)
 				mg, exists := byKey[comp]
 				if !exists {
 					slots := make([]wire.PartialSlot, len(first.AggHeaders))
@@ -636,10 +1116,15 @@ func MergePartials(partials []*wire.PartialResult) *QueryResponse {
 		sc := int(first.SortColIdx)
 		if sc >= 0 && sc < len(first.AggHeaders) {
 			sort.Slice(rows, func(i, j int) bool {
-				if first.SortDesc {
-					return rows[i].Values[sc] > rows[j].Values[sc]
+				a, b := rows[i].Values[sc], rows[j].Values[sc]
+				aNaN, bNaN := math.IsNaN(a), math.IsNaN(b)
+				if aNaN || bNaN {
+					return !aNaN && bNaN
 				}
-				return rows[i].Values[sc] < rows[j].Values[sc]
+				if first.SortDesc {
+					return a > b
+				}
+				return a < b
 			})
 		}
 

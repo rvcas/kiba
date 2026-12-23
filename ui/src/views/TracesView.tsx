@@ -1,9 +1,10 @@
 import { ChevronDown, ChevronRight, RefreshCw, Search, Sparkles } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Sheet } from '../components/ui/Sheet';
 import {
     type EventRow,
+    escapeKqlString,
     formatDateTime,
     formatDurationMs,
     formatTimestamp,
@@ -14,6 +15,7 @@ import {
 } from '../lib/api';
 
 interface ParsedSpan {
+    rowKey: string;
     row: EventRow;
     attrs: Record<string, string>;
     spanId: string;
@@ -48,7 +50,9 @@ function buildSpanTree(rows: EventRow[]): {
     totalStartMs: number;
     totalDurationMs: number;
     services: string[];
+    totalSpans: number;
     totalLogs: number;
+    orphanLogs: { row: EventRow; attrs: Record<string, string> }[];
     errorCount: number;
 } {
     const spanRows: EventRow[] = [];
@@ -68,10 +72,12 @@ function buildSpanTree(rows: EventRow[]): {
         const lat = Number(attrs['latency_ms']);
         const durationMs = Number.isFinite(lat) && lat >= 0 ? lat : 1;
         const isError = row.severity >= 17 || attrs['status.code']?.toUpperCase() === 'ERROR';
+        const spanId = row.span_id || `span-${idx}`;
         return {
+            rowKey: `${spanId}-${idx}`,
             row,
             attrs,
-            spanId: row.span_id || `span-${idx}`,
+            spanId,
             parentSpanId: attrs['parent_span_id'] ?? '',
             service: attrs['service'] ?? 'unknown',
             name: attrs['span.name'] ?? 'unnamed-span',
@@ -86,7 +92,9 @@ function buildSpanTree(rows: EventRow[]): {
 
     const byId = new Map<string, ParsedSpan>();
     for (const s of spans) {
-        byId.set(s.spanId, s);
+        if (!byId.has(s.spanId)) {
+            byId.set(s.spanId, s);
+        }
     }
 
     let minStart = spans.length > 0 ? spans[0]!.startMs : 0;
@@ -96,7 +104,7 @@ function buildSpanTree(rows: EventRow[]): {
         if (s.startMs + s.durationMs > maxEnd) maxEnd = s.startMs + s.durationMs;
     }
 
-    // Attach correlated logs to their parent span (or first span as fallback).
+    const orphanLogs: { row: EventRow; attrs: Record<string, string> }[] = [];
     for (const lr of logRows) {
         const attrs = parseAttrs(lr.attrs);
         const target = (lr.span_id ? byId.get(lr.span_id) : undefined) ?? spans[0];
@@ -106,29 +114,48 @@ function buildSpanTree(rows: EventRow[]): {
                 attrs,
                 offsetMs: lr.timestamp_ns / 1e6 - minStart,
             });
+        } else {
+            orphanLogs.push({ row: lr, attrs });
         }
     }
 
     const childrenMap = new Map<string, ParsedSpan[]>();
     const roots: ParsedSpan[] = [];
     for (const s of spans) {
-        if (s.parentSpanId && byId.has(s.parentSpanId) && s.parentSpanId !== s.spanId) {
-            const list = childrenMap.get(s.parentSpanId) ?? [];
+        const parent = s.parentSpanId ? byId.get(s.parentSpanId) : undefined;
+        if (parent && parent.rowKey !== s.rowKey) {
+            const list = childrenMap.get(parent.rowKey) ?? [];
             list.push(s);
-            childrenMap.set(s.parentSpanId, list);
+            childrenMap.set(parent.rowKey, list);
         } else {
             roots.push(s);
         }
     }
 
-    const buildNode = (span: ParsedSpan, depth: number): TreeNode => {
-        const kids = (childrenMap.get(span.spanId) ?? [])
+    const visited = new Set<string>();
+    const buildNode = (span: ParsedSpan, depth: number): TreeNode | null => {
+        if (visited.has(span.rowKey)) return null;
+        visited.add(span.rowKey);
+        const kids = (childrenMap.get(span.rowKey) ?? [])
             .sort((a, b) => a.startMs - b.startMs)
-            .map((c) => buildNode(c, depth + 1));
+            .map((c) => buildNode(c, depth + 1))
+            .filter((n): n is TreeNode => n !== null);
         return { span, depth, children: kids };
     };
 
-    const nodes = roots.map((r) => buildNode(r, 0));
+    const nodes: TreeNode[] = [];
+    for (const r of roots) {
+        const n = buildNode(r, 0);
+        if (n) nodes.push(n);
+    }
+    // Promote any unvisited spans belonging to cycles so they remain visible.
+    for (const s of spans) {
+        if (!visited.has(s.rowKey)) {
+            const n = buildNode(s, 0);
+            if (n) nodes.push(n);
+        }
+    }
+
     const serviceSet = new Set<string>();
     let errorCount = 0;
     for (const s of spans) {
@@ -141,7 +168,9 @@ function buildSpanTree(rows: EventRow[]): {
         totalStartMs: minStart,
         totalDurationMs: Math.max(0.5, maxEnd - minStart),
         services: Array.from(serviceSet),
+        totalSpans: spans.length,
         totalLogs: logRows.length,
+        orphanLogs,
         errorCount,
     };
 }
@@ -150,6 +179,7 @@ export function TracesView({
     activeTraceId,
     onSelectTrace,
     refreshNonce,
+    readonly,
     onExploreService,
     onSeedDemo,
     seeding,
@@ -157,6 +187,7 @@ export function TracesView({
     activeTraceId: string;
     onSelectTrace: (traceId: string) => void;
     refreshNonce: number;
+    readonly: boolean;
     onExploreService: (service: string) => void;
     onSeedDemo: () => void;
     seeding: boolean;
@@ -164,6 +195,7 @@ export function TracesView({
     const [searchInput, setSearchInput] = useState(activeTraceId);
     const [recentTraces, setRecentTraces] = useState<TraceSummary[]>([]);
     const [traceRows, setTraceRows] = useState<EventRow[]>([]);
+    const [traceMatchedRows, setTraceMatchedRows] = useState<number>(0);
     const [fetchMs, setFetchMs] = useState<number>(0);
     const [prunedStats, setPrunedStats] = useState<string>('');
     const [loadingList, setLoadingList] = useState(false);
@@ -172,14 +204,30 @@ export function TracesView({
     const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
     const [selectedSpan, setSelectedSpan] = useState<ParsedSpan | null>(null);
 
+    const activeTraceIdRef = useRef<string>(activeTraceId);
+    const listAbortRef = useRef<AbortController | null>(null);
+    const traceAbortRef = useRef<AbortController | null>(null);
+
     useEffect(() => {
+        activeTraceIdRef.current = activeTraceId;
         setSearchInput(activeTraceId);
     }, [activeTraceId]);
 
+    useEffect(() => {
+        return () => {
+            listAbortRef.current?.abort();
+            traceAbortRef.current?.abort();
+        };
+    }, []);
+
     const loadRecentTraces = useCallback(async () => {
+        listAbortRef.current?.abort();
+        const ctrl = new AbortController();
+        listAbortRef.current = ctrl;
+
         setLoadingList(true);
         try {
-            const { data } = await runKQL('@all | kind == span | sort(ts, desc) | take(300)');
+            const { data } = await runKQL('@all | kind == span | sort(ts, desc) | take(300)', undefined, ctrl.signal);
             const grouped = new Map<string, EventRow[]>();
             for (const row of data.rows ?? []) {
                 if (!row.trace_id) continue;
@@ -224,25 +272,47 @@ export function TracesView({
 
             summaries.sort((a, b) => b.startNS - a.startNS);
             setRecentTraces(summaries);
-            if (!activeTraceId && summaries.length > 0) {
+            if (!activeTraceIdRef.current && summaries.length > 0) {
                 onSelectTrace(summaries[0]!.traceId);
             }
         } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
             setError(err instanceof Error ? err.message : String(err));
         } finally {
             setLoadingList(false);
         }
-    }, [activeTraceId, onSelectTrace]);
+    }, [onSelectTrace]);
 
     const loadTrace = useCallback(async (tid: string) => {
         const clean = tid.trim().replace(/^0x/, '');
         if (!clean) return;
+        if (!/^[0-9a-fA-F]{1,32}$/.test(clean)) {
+            setError('Trace ID must be 1–32 hexadecimal characters.');
+            setTraceRows([]);
+            setTraceMatchedRows(0);
+            setSelectedSpan(null);
+            return;
+        }
+
+        traceAbortRef.current?.abort();
+        const ctrl = new AbortController();
+        traceAbortRef.current = ctrl;
+
         setLoadingTrace(true);
         setError(null);
         setCollapsed(new Set());
+        setSelectedSpan(null);
+        setTraceRows([]);
+        setTraceMatchedRows(0);
         try {
-            const { data, elapsedMs } = await runKQL(`@all | trace_id == "${clean}" | sort(ts, asc) | take(1000)`);
+            const escaped = escapeKqlString(clean);
+            const { data, elapsedMs } = await runKQL(
+                `@all | trace_id == "${escaped}" | sort(ts, asc) | take(1000)`,
+                undefined,
+                ctrl.signal,
+            );
             setTraceRows(data.rows ?? []);
+            setTraceMatchedRows(data.matched_rows);
             setFetchMs(elapsedMs);
             if (data.stats.granules_total > 0) {
                 const pct = ((data.stats.granules_pruned / data.stats.granules_total) * 100).toFixed(1);
@@ -251,6 +321,7 @@ export function TracesView({
                 setPrunedStats('memtable scan');
             }
         } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
             setError(err instanceof Error ? err.message : String(err));
         } finally {
             setLoadingTrace(false);
@@ -273,7 +344,7 @@ export function TracesView({
         const out: { node: TreeNode; hasChildren: boolean }[] = [];
         const walk = (node: TreeNode) => {
             out.push({ node, hasChildren: node.children.length > 0 });
-            if (collapsed.has(node.span.spanId)) return;
+            if (collapsed.has(node.span.rowKey)) return;
             for (const c of node.children) {
                 walk(c);
             }
@@ -282,11 +353,11 @@ export function TracesView({
         return out;
     }, [tree.nodes, collapsed]);
 
-    const toggleCollapse = (spanId: string) => {
+    const toggleCollapse = (rowKey: string) => {
         setCollapsed((prev) => {
             const next = new Set(prev);
-            if (next.has(spanId)) next.delete(spanId);
-            else next.add(spanId);
+            if (next.has(rowKey)) next.delete(rowKey);
+            else next.add(rowKey);
             return next;
         });
     };
@@ -294,19 +365,26 @@ export function TracesView({
     const handleSearchSubmit = (e: React.FormEvent) => {
         e.preventDefault();
         const tid = searchInput.trim();
-        if (tid) {
-            onSelectTrace(tid);
-            void loadTrace(tid);
+        if (!tid) return;
+        const clean = tid.replace(/^0x/, '');
+        if (!/^[0-9a-fA-F]{1,32}$/.test(clean)) {
+            setError('Trace ID must be 1–32 hexadecimal characters.');
+            return;
+        }
+        onSelectTrace(clean);
+        if (clean === activeTraceId) {
+            void loadTrace(clean);
         }
     };
 
     const rootSpan = tree.nodes[0]?.span;
+    const isTruncated = traceMatchedRows > traceRows.length;
 
     return (
         <div data-component="traces-view">
             <form data-component="trace-toolbar" onSubmit={handleSearchSubmit}>
                 <div data-slot="search">
-                    <Search size={14} style={{ color: 'var(--color-ink-faint)' }} />
+                    <Search size={14} data-slot="search-icon" />
                     <input
                         value={searchInput}
                         onChange={(e) => setSearchInput(e.target.value)}
@@ -335,19 +413,25 @@ export function TracesView({
                         <span>{recentTraces.length}</span>
                     </div>
                     {recentTraces.length === 0 ? (
-                        <div data-component="empty-state" style={{ padding: '24px 16px' }}>
+                        <div data-component="empty-state" data-compact="">
                             <div data-slot="title">No traces yet</div>
-                            <div data-slot="desc">Seed demo OTLP traces to explore parent→child waterfalls.</div>
-                            <button
-                                type="button"
-                                data-component="btn"
-                                data-variant="primary"
-                                disabled={seeding}
-                                onClick={onSeedDemo}
-                            >
-                                <Sparkles size={13} />
-                                <span>{seeding ? 'Seeding…' : 'Seed Demo'}</span>
-                            </button>
+                            <div data-slot="desc">
+                                {readonly
+                                    ? 'Ingest OTLP traces to explore parent→child waterfalls.'
+                                    : 'Seed demo OTLP traces to explore parent→child waterfalls.'}
+                            </div>
+                            {!readonly && (
+                                <button
+                                    type="button"
+                                    data-component="btn"
+                                    data-variant="primary"
+                                    disabled={seeding}
+                                    onClick={onSeedDemo}
+                                >
+                                    <Sparkles size={13} />
+                                    <span>{seeding ? 'Seeding…' : 'Seed Demo'}</span>
+                                </button>
+                            )}
                         </div>
                     ) : (
                         recentTraces.map((tr) => (
@@ -399,8 +483,13 @@ export function TracesView({
                                         {formatDurationMs(tree.totalDurationMs)}
                                     </span>
                                     <span data-component="badge" data-tone="neutral">
-                                        {flatVisible.length} spans · {tree.totalLogs} correlated logs
+                                        {tree.totalSpans} spans · {tree.totalLogs} correlated logs
                                     </span>
+                                    {isTruncated && (
+                                        <span data-component="badge" data-tone="warn">
+                                            Showing {traceRows.length} of {traceMatchedRows.toLocaleString()} events
+                                        </span>
+                                    )}
                                     {tree.errorCount > 0 && (
                                         <span data-component="badge" data-tone="error">
                                             {tree.errorCount} error spans
@@ -443,21 +532,30 @@ export function TracesView({
                                         0.7,
                                         Math.min(100 - leftPct, (s.durationMs / tree.totalDurationMs) * 100),
                                     );
-                                    const labelOnLeft = leftPct + widthPct > 78;
+                                    const barSide =
+                                        leftPct + widthPct > 78 ? (leftPct > 18 ? 'left' : 'inside') : 'right';
                                     const color = s.isError ? 'var(--color-crimson)' : serviceColor(s.service);
-                                    const isCollapsed = collapsed.has(s.spanId);
+                                    const isCollapsed = collapsed.has(s.rowKey);
+                                    const indentDepth = Math.min(node.depth, 10);
 
                                     return (
                                         <div
-                                            key={s.spanId}
+                                            key={s.rowKey}
                                             data-slot="span-row"
                                             data-error={s.isError || undefined}
-                                            data-selected={selectedSpan?.spanId === s.spanId || undefined}
+                                            data-selected={selectedSpan?.rowKey === s.rowKey || undefined}
+                                            tabIndex={0}
                                             onClick={() => setSelectedSpan(s)}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter' || e.key === ' ') {
+                                                    e.preventDefault();
+                                                    setSelectedSpan(s);
+                                                }
+                                            }}
                                         >
                                             <div
                                                 data-slot="span-tree"
-                                                style={{ paddingLeft: `${12 + node.depth * 18}px` }}
+                                                style={{ paddingLeft: `${12 + indentDepth * 18}px` }}
                                             >
                                                 {hasChildren ? (
                                                     <button
@@ -465,7 +563,7 @@ export function TracesView({
                                                         data-slot="toggle"
                                                         onClick={(e) => {
                                                             e.stopPropagation();
-                                                            toggleCollapse(s.spanId);
+                                                            toggleCollapse(s.rowKey);
                                                         }}
                                                         aria-label={
                                                             isCollapsed ? 'Expand child spans' : 'Collapse child spans'
@@ -478,7 +576,7 @@ export function TracesView({
                                                         )}
                                                     </button>
                                                 ) : (
-                                                    <span style={{ width: '18px', flexShrink: 0 }} />
+                                                    <span data-slot="toggle-spacer" />
                                                 )}
                                                 <span data-slot="service-dot" style={{ background: color }} />
                                                 <div data-slot="span-label">
@@ -489,41 +587,68 @@ export function TracesView({
                                                 </div>
                                             </div>
                                             <div data-slot="timeline">
-                                                <div
-                                                    data-slot="bar"
-                                                    data-error={s.isError || undefined}
-                                                    style={{
-                                                        left: `${leftPct}%`,
-                                                        width: `${widthPct}%`,
-                                                        background: color,
-                                                    }}
-                                                >
-                                                    <span data-slot="bar-dur" data-inside={labelOnLeft || undefined}>
-                                                        {formatDurationMs(s.durationMs)}
-                                                    </span>
+                                                <div data-slot="timeline-track">
+                                                    <div
+                                                        data-slot="bar"
+                                                        data-error={s.isError || undefined}
+                                                        style={{
+                                                            left: `${leftPct}%`,
+                                                            width: `${widthPct}%`,
+                                                            background: color,
+                                                        }}
+                                                    >
+                                                        <span data-slot="bar-dur" data-side={barSide}>
+                                                            {formatDurationMs(s.durationMs)}
+                                                        </span>
+                                                    </div>
+                                                    {s.logs.map((lg, li) => {
+                                                        const logPct = Math.max(
+                                                            0.5,
+                                                            Math.min(99.5, (lg.offsetMs / tree.totalDurationMs) * 100),
+                                                        );
+                                                        const sev = severityMeta(lg.row.severity);
+                                                        return (
+                                                            <span
+                                                                key={li}
+                                                                data-slot="log-diamond"
+                                                                data-tone={sev.tone}
+                                                                style={{ left: `${logPct}%` }}
+                                                                title={`[${sev.label}] ${lg.attrs['body'] ?? lg.row.attrs}`}
+                                                            />
+                                                        );
+                                                    })}
                                                 </div>
-                                                {s.logs.map((lg, li) => {
-                                                    const logPct = Math.max(
-                                                        0.5,
-                                                        Math.min(99.5, (lg.offsetMs / tree.totalDurationMs) * 100),
-                                                    );
-                                                    const sev = severityMeta(lg.row.severity);
-                                                    return (
-                                                        <span
-                                                            key={li}
-                                                            data-slot="log-diamond"
-                                                            data-tone={sev.tone}
-                                                            style={{ left: `${logPct}%` }}
-                                                            title={`[${sev.label}] ${lg.attrs['body'] ?? lg.row.attrs}`}
-                                                        />
-                                                    );
-                                                })}
                                             </div>
                                         </div>
                                     );
                                 })}
                             </div>
                         </>
+                    ) : tree.orphanLogs.length > 0 ? (
+                        <div data-slot="orphan-card">
+                            <div data-slot="trace-title">Correlated Logs ({tree.orphanLogs.length})</div>
+                            <div data-slot="trace-id">
+                                trace_id: {activeTraceId} (no span events found in this trace)
+                            </div>
+                            <div data-slot="log-list">
+                                {tree.orphanLogs.map((lg, i) => {
+                                    const sev = severityMeta(lg.row.severity);
+                                    return (
+                                        <div key={i} data-slot="log-item">
+                                            <div data-slot="log-item-head">
+                                                <span data-component="badge" data-tone={sev.tone}>
+                                                    {sev.label}
+                                                </span>
+                                                <span data-slot="log-item-ts">
+                                                    {formatTimestamp(lg.row.timestamp_ns)}
+                                                </span>
+                                            </div>
+                                            <div>{lg.attrs['body'] ?? lg.row.attrs}</div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
                     ) : (
                         <div data-component="empty-state">
                             <div data-slot="title">Select a trace to render its waterfall</div>
@@ -563,7 +688,7 @@ export function TracesView({
             >
                 {selectedSpan && (
                     <>
-                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <div data-slot="badge-row">
                             <span data-component="badge" data-tone={selectedSpan.isError ? 'error' : 'ok'}>
                                 {selectedSpan.isError ? 'ERROR' : 'OK'}
                             </span>
@@ -609,44 +734,17 @@ export function TracesView({
 
                         {selectedSpan.logs.length > 0 && (
                             <div>
-                                <div
-                                    style={{
-                                        fontFamily: 'var(--font-mono)',
-                                        fontSize: '11px',
-                                        textTransform: 'uppercase',
-                                        letterSpacing: '0.06em',
-                                        color: 'var(--color-ink-faint)',
-                                        marginBottom: '8px',
-                                    }}
-                                >
-                                    Correlated Logs ({selectedSpan.logs.length})
-                                </div>
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                <div data-slot="section-label">Correlated Logs ({selectedSpan.logs.length})</div>
+                                <div data-slot="log-list">
                                     {selectedSpan.logs.map((lg, i) => {
                                         const sev = severityMeta(lg.row.severity);
                                         return (
-                                            <div
-                                                key={i}
-                                                style={{
-                                                    padding: '10px 12px',
-                                                    border: '1px solid var(--color-rule)',
-                                                    borderRadius: 'var(--radius-md)',
-                                                    background: 'var(--color-canvas)',
-                                                    fontFamily: 'var(--font-mono)',
-                                                    fontSize: '12px',
-                                                }}
-                                            >
-                                                <div
-                                                    style={{
-                                                        display: 'flex',
-                                                        justifyContent: 'space-between',
-                                                        marginBottom: '4px',
-                                                    }}
-                                                >
+                                            <div key={i} data-slot="log-item">
+                                                <div data-slot="log-item-head">
                                                     <span data-component="badge" data-tone={sev.tone}>
                                                         {sev.label}
                                                     </span>
-                                                    <span style={{ color: 'var(--color-ink-muted)', fontSize: '11px' }}>
+                                                    <span data-slot="log-item-ts">
                                                         +{formatDurationMs(Math.max(0, lg.offsetMs))}
                                                     </span>
                                                 </div>

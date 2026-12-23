@@ -135,15 +135,96 @@ Plan_Agg :: struct #packed {
 
 // Plan_View provides zero-copy, zero-allocation typed access over a raw KPLN v1 binary buffer.
 Plan_View :: struct {
-	raw:    []u8,
-	header: Plan_Header,
-	exprs:  []Plan_Expr,
-	groups: []Plan_Group,
-	aggs:   []Plan_Agg,
-	pool:   []u8,
+	raw:            []u8,
+	header:         Plan_Header,
+	exprs:          []Plan_Expr,
+	groups:         []Plan_Group,
+	aggs:           []Plan_Agg,
+	pool:           []u8,
+	max_expr_depth: u8,
 }
 
-// plan_open validates and opens a KPLN v1 binary buffer with zero allocations.
+MAX_PLAN_EXPR_DEPTH :: 64
+MAX_PLAN_EXPRS :: 32767
+
+@(private)
+validate_pool_slice :: #force_inline proc(pool_len: int, off, length: u32) -> bool {
+	return u64(off) + u64(length) <= u64(pool_len)
+}
+
+@(private)
+validate_lit_at :: proc(pool: []u8, vt: Plan_Val_Type, off: u32) -> bool {
+	pl := u64(len(pool))
+	o := u64(off)
+	switch vt {
+	case .Null:
+		return true
+	case .Bool:
+		return o + 1 <= pl
+	case .Int64, .Float64, .Span8:
+		return o + 8 <= pl
+	case .Trace16:
+		return o + 16 <= pl
+	case .String:
+		if o + 4 > pl { return false }
+		slen := u64(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(pool), int(off)))))
+		return o + 4 + slen <= pl
+	}
+	return false
+}
+
+@(private)
+validate_in_list_at :: proc(pool: []u8, off: u32) -> bool {
+	pl := len(pool)
+	pos := u64(off)
+	if pos + 4 > u64(pl) {
+		return false
+	}
+	count := intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(pool), int(off))))
+	if u64(count) > u64(pl) {
+		return false
+	}
+	pos += 4
+	for _ in 0 ..< count {
+		if pos + 1 > u64(pl) {
+			return false
+		}
+		vt := Plan_Val_Type(pool[pos])
+		pos += 1
+		switch vt {
+		case .Null:
+		case .Bool:
+			if pos + 1 > u64(pl) { return false }
+			pos += 1
+		case .Int64, .Float64, .Span8:
+			if pos + 8 > u64(pl) { return false }
+			pos += 8
+		case .Trace16:
+			if pos + 16 > u64(pl) { return false }
+			pos += 16
+		case .String:
+			if pos + 4 > u64(pl) { return false }
+			slen := u64(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(pool), int(pos)))))
+			if pos + 4 + slen > u64(pl) { return false }
+			pos += 4 + slen
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+valid_field_kind :: #force_inline proc(fk: u8) -> bool {
+	return fk <= u8(Field_Kind.Env_Shard)
+}
+
+@(private)
+valid_val_type :: #force_inline proc(vt: u8) -> bool {
+	return vt <= u8(Plan_Val_Type.Span8)
+}
+
+// plan_open validates and opens a KPLN v1 binary buffer with full bounds, enum, DAG, and depth checks.
 plan_open :: proc(raw: []u8) -> (p: Plan_View, ok: bool) {
 	if len(raw) < size_of(Plan_Header) {
 		return {}, false
@@ -152,19 +233,29 @@ plan_open :: proc(raw: []u8) -> (p: Plan_View, ok: bool) {
 	if hdr.magic != KPLN_MAGIC || u16(hdr.version) != KPLN_VERSION {
 		return {}, false
 	}
+	if hdr.result_mode > u8(Result_Mode.Rows) {
+		return {}, false
+	}
 
 	ec := int(u16(hdr.expr_count))
 	gc := int(hdr.group_count)
 	ac := int(hdr.agg_count)
+	if ec > MAX_PLAN_EXPRS {
+		return {}, false
+	}
+
+	total_need := u64(size_of(Plan_Header)) +
+		u64(ec)*u64(size_of(Plan_Expr)) +
+		u64(gc)*u64(size_of(Plan_Group)) +
+		u64(ac)*u64(size_of(Plan_Agg))
+	if total_need > u64(len(raw)) {
+		return {}, false
+	}
 
 	off := size_of(Plan_Header)
 	expr_bytes := ec * size_of(Plan_Expr)
 	group_bytes := gc * size_of(Plan_Group)
 	agg_bytes := ac * size_of(Plan_Agg)
-
-	if off + expr_bytes + group_bytes + agg_bytes > len(raw) {
-		return {}, false
-	}
 
 	p.raw = raw
 	p.header = hdr
@@ -182,10 +273,111 @@ plan_open :: proc(raw: []u8) -> (p: Plan_View, ok: bool) {
 	off += agg_bytes
 	p.pool = raw[off:]
 
-	if int(i16(hdr.root_expr)) >= ec || int(i16(hdr.root_expr)) < -1 {
+	root := int(i16(hdr.root_expr))
+	if root < -1 || root >= ec {
 		return {}, false
 	}
+	sort_col := int(i16(hdr.sort_col_idx))
+	if sort_col < -2 || sort_col >= ac {
+		return {}, false
+	}
+
+	// Validate expressions in strict post-order DAG (child < idx, depth <= MAX_PLAN_EXPR_DEPTH).
+	stack_depths: [256]u8
+	heap_depths: []u8
+	depths := stack_depths[:ec] if ec <= len(stack_depths) else nil
+	if ec > len(stack_depths) {
+		heap_depths = make([]u8, ec)
+		depths = heap_depths
+	}
+	defer if len(heap_depths) > 0 { delete(heap_depths) }
+
+	pool_len := len(p.pool)
+	max_d: u8 = 0
+	for e, idx in p.exprs {
+		if e.op < u8(Plan_Op.And) || e.op > u8(Plan_Op.In) {
+			return {}, false
+		}
+		op := Plan_Op(e.op)
+		switch op {
+		case .And, .Or:
+			la := u64(u32(e.a))
+			rb := u64(u32(e.b))
+			if la >= u64(idx) || rb >= u64(idx) {
+				return {}, false
+			}
+			d := 1 + max(depths[la], depths[rb])
+			if d > MAX_PLAN_EXPR_DEPTH {
+				return {}, false
+			}
+			depths[idx] = d
+		case .Not:
+			ia := u64(u32(e.a))
+			if ia >= u64(idx) {
+				return {}, false
+			}
+			d := 1 + depths[ia]
+			if d > MAX_PLAN_EXPR_DEPTH {
+				return {}, false
+			}
+			depths[idx] = d
+		case .Exists:
+			if !valid_field_kind(e.field_kind) || !validate_pool_slice(pool_len, u32(e.a), u32(e.b)) {
+				return {}, false
+			}
+			depths[idx] = 1
+		case .In:
+			if !valid_field_kind(e.field_kind) || !validate_pool_slice(pool_len, u32(e.a), u32(e.b)) || !validate_in_list_at(p.pool, u32(e.c)) {
+				return {}, false
+			}
+			depths[idx] = 1
+		case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains:
+			if !valid_field_kind(e.field_kind) || !valid_val_type(e.val_type) ||
+			   !validate_pool_slice(pool_len, u32(e.a), u32(e.b)) ||
+			   !validate_lit_at(p.pool, Plan_Val_Type(e.val_type), u32(e.c)) {
+				return {}, false
+			}
+			depths[idx] = 1
+		}
+		if depths[idx] > max_d {
+			max_d = depths[idx]
+		}
+	}
+	p.max_expr_depth = max_d
+
+	for g in p.groups {
+		if g.kind > u8(Group_Kind.Time_Bucket) {
+			return {}, false
+		}
+		if Group_Kind(g.kind) == .Time_Bucket {
+			if i64(g.bucket_ns) <= 0 {
+				return {}, false
+			}
+		} else if !validate_pool_slice(pool_len, u32(g.key_off), u32(g.key_len)) {
+			return {}, false
+		}
+	}
+
+	for ag in p.aggs {
+		if ag.op > u8(Agg_Op.Rate) {
+			return {}, false
+		}
+		if !validate_pool_slice(pool_len, u32(ag.col_off), u32(ag.col_len)) ||
+		   !validate_pool_slice(pool_len, u32(ag.alias_off), u32(ag.alias_len)) {
+			return {}, false
+		}
+		fr := i32(ag.filter_root)
+		if fr < -1 || int(fr) >= ec {
+			return {}, false
+		}
+	}
+
 	return p, true
+}
+
+// plan_expr_max_depth returns the maximum expression tree depth computed during plan_open.
+plan_expr_max_depth :: #force_inline proc(p: ^Plan_View) -> int {
+	return int(p.max_expr_depth)
 }
 
 plan_pool_str :: #force_inline proc(p: ^Plan_View, off, length: u32) -> string {
@@ -327,7 +519,7 @@ parse_duration_ns :: proc(txt: string) -> (ns: i64, ok: bool) {
 	}
 
 	val, vok := strconv.parse_i64(s[:split])
-	if !vok {
+	if !vok || val < 0 {
 		return 0, false
 	}
 	unit := s[split:]
@@ -344,6 +536,9 @@ parse_duration_ns :: proc(txt: string) -> (ns: i64, ok: bool) {
 		return 0, false
 	}
 
+	if val > max(i64)/mult {
+		return 0, false
+	}
 	res := val * mult
 	return -res if neg else res, true
 }
@@ -447,6 +642,17 @@ parse_severity_enum :: proc(name: string) -> (i64, bool) {
 }
 
 @(private)
+c_push_expr :: proc(c: ^Compiler, e: Plan_Expr) -> i32 {
+	if len(c.exprs) >= MAX_PLAN_EXPRS {
+		c_err(c, "query expression count exceeds KPLN limit (32767)")
+		return -1
+	}
+	idx := i32(len(c.exprs))
+	append(&c.exprs, e)
+	return idx
+}
+
+@(private)
 compile_expr :: proc(c: ^Compiler, node_idx: Node_Idx) -> i32 {
 	if c.has_error || node_idx == NODE_NONE {
 		return -1
@@ -461,37 +667,29 @@ compile_expr :: proc(c: ^Compiler, node_idx: Node_Idx) -> i32 {
 		l := compile_expr(c, Node_Idx(lhs))
 		r := compile_expr(c, Node_Idx(rhs))
 		if c.has_error { return -1 }
-		idx := i32(len(c.exprs))
-		append(&c.exprs, Plan_Expr{op = u8(Plan_Op.And), a = u32le(l), b = u32le(r)})
-		return idx
+		return c_push_expr(c, Plan_Expr{op = u8(Plan_Op.And), a = u32le(l), b = u32le(r)})
 
 	case .Expr_Or:
 		l := compile_expr(c, Node_Idx(lhs))
 		r := compile_expr(c, Node_Idx(rhs))
 		if c.has_error { return -1 }
-		idx := i32(len(c.exprs))
-		append(&c.exprs, Plan_Expr{op = u8(Plan_Op.Or), a = u32le(l), b = u32le(r)})
-		return idx
+		return c_push_expr(c, Plan_Expr{op = u8(Plan_Op.Or), a = u32le(l), b = u32le(r)})
 
 	case .Expr_Not:
 		inner := compile_expr(c, Node_Idx(lhs))
 		if c.has_error { return -1 }
-		idx := i32(len(c.exprs))
-		append(&c.exprs, Plan_Expr{op = u8(Plan_Op.Not), a = u32le(inner)})
-		return idx
+		return c_push_expr(c, Plan_Expr{op = u8(Plan_Op.Not), a = u32le(inner)})
 
 	case .Expr_Exists:
 		key := token_text(&c.ast.tokens, Token_Idx(lhs))
 		fk := classify_field_kind(key)
 		koff, klen := c_pool_raw_str(c, key)
-		idx := i32(len(c.exprs))
-		append(&c.exprs, Plan_Expr{
+		return c_push_expr(c, Plan_Expr{
 			op         = u8(Plan_Op.Exists),
 			field_kind = u8(fk),
 			a          = u32le(koff),
 			b          = u32le(klen),
 		})
-		return idx
 
 	case .Expr_Cmp:
 		ftok := Token_Idx(c.ast.extra_data[lhs])
@@ -521,8 +719,7 @@ compile_expr :: proc(c: ^Compiler, node_idx: Node_Idx) -> i32 {
 			return -1
 		}
 
-		idx := i32(len(c.exprs))
-		append(&c.exprs, Plan_Expr{
+		return c_push_expr(c, Plan_Expr{
 			op         = u8(pop),
 			field_kind = u8(fk),
 			val_type   = u8(vtype),
@@ -530,7 +727,6 @@ compile_expr :: proc(c: ^Compiler, node_idx: Node_Idx) -> i32 {
 			b          = u32le(klen),
 			c          = u32le(lit_off),
 		})
-		return idx
 
 	case .Expr_In:
 		key := token_text(&c.ast.tokens, Token_Idx(lhs))
@@ -552,8 +748,7 @@ compile_expr :: proc(c: ^Compiler, node_idx: Node_Idx) -> i32 {
 			_ = vt
 		}
 
-		idx := i32(len(c.exprs))
-		append(&c.exprs, Plan_Expr{
+		return c_push_expr(c, Plan_Expr{
 			op         = u8(Plan_Op.In),
 			field_kind = u8(fk),
 			val_type   = u8(Plan_Val_Type.Null),
@@ -561,7 +756,6 @@ compile_expr :: proc(c: ^Compiler, node_idx: Node_Idx) -> i32 {
 			b          = u32le(klen),
 			c          = u32le(lit_start),
 		})
-		return idx
 
 	case:
 		c_err(c, "unexpected node in filter expression")
@@ -577,6 +771,22 @@ compile_literal :: proc(c: ^Compiler, fk: Field_Kind, val_node: Node_Idx) -> (vt
 
 	#partial switch vtag {
 	case .Val_Int:
+		if fk == .Env_Trace {
+			tid: [16]u8
+			if parse_hex_bytes(txt, tid[:]) {
+				return .Trace16, c_pool_lit_bytes(c, tid[:]), true
+			}
+			c_err(c, "trace_id must be a 32-character hex value")
+			return .Null, 0, false
+		}
+		if fk == .Env_Span {
+			sid: [8]u8
+			if parse_hex_bytes(txt, sid[:]) {
+				return .Span8, c_pool_lit_bytes(c, sid[:]), true
+			}
+			c_err(c, "span_id must be a 16-character hex value")
+			return .Null, 0, false
+		}
 		v, pok := strconv.parse_i64(txt)
 		if !pok {
 			c_err(c, "invalid integer literal")
@@ -766,6 +976,9 @@ compile_dsl_to_plan :: proc(
 			if !dok || dur_ns <= 0 {
 				return nil, "relative window duration must be positive (e.g. @15m)", false
 			}
+			if now_ns < min(i64)+dur_ns {
+				return nil, "relative window start underflows int64", false
+			}
 			hdr.flags = u16le(PLAN_FLAG_HAS_TIME_RANGE)
 			hdr.time_start_ns = i64le(now_ns - dur_ns)
 			hdr.time_end_ns = i64le(now_ns)
@@ -797,6 +1010,9 @@ compile_dsl_to_plan :: proc(
 
 		#partial switch stag {
 		case .Stage_Filter:
+			if Result_Mode(hdr.result_mode) == .Aggregate {
+				return nil, "filter stages are not allowed after by(...) / -> aggregations", false
+			}
 			eidx := compile_expr(&c, Node_Idx(slhs))
 			if c.has_error {
 				return nil, c.err_msg, false
@@ -804,8 +1020,10 @@ compile_dsl_to_plan :: proc(
 			if root_expr < 0 {
 				root_expr = eidx
 			} else {
-				combined := i32(len(c.exprs))
-				append(&c.exprs, Plan_Expr{op = u8(Plan_Op.And), a = u32le(root_expr), b = u32le(eidx)})
+				combined := c_push_expr(&c, Plan_Expr{op = u8(Plan_Op.And), a = u32le(root_expr), b = u32le(eidx)})
+				if c.has_error {
+					return nil, c.err_msg, false
+				}
 				root_expr = combined
 			}
 
@@ -813,6 +1031,9 @@ compile_dsl_to_plan :: proc(
 			hdr.result_mode = u8(Result_Mode.Aggregate)
 			grp_nodes := ast_extra_slice(&ast, slhs)
 			for gn_u32 in grp_nodes {
+				if len(c.groups) >= 255 {
+					return nil, "group count exceeds KPLN limit (255)", false
+				}
 				gn := Node_Idx(gn_u32)
 				gtag := ast.nodes.tag[gn]
 				gtok := Token_Idx(ast.nodes.lhs[gn])
@@ -836,11 +1057,17 @@ compile_dsl_to_plan :: proc(
 
 			agg_nodes := ast_extra_slice(&ast, srhs)
 			if len(agg_nodes) == 0 {
+				if len(c.aggs) >= 255 {
+					return nil, "aggregation count exceeds KPLN limit (255)", false
+				}
 				// Default count() aggregation when '-> ...' is omitted after by(...).
 				aoff, alen := c_pool_raw_str(&c, "count")
 				append(&c.aggs, Plan_Agg{op = u8(Agg_Op.Count), alias_off = u32le(aoff), alias_len = u32le(alen), filter_root = -1})
 			} else {
 				for an_u32 in agg_nodes {
+					if len(c.aggs) >= 255 {
+						return nil, "aggregation count exceeds KPLN limit (255)", false
+					}
 					an := Node_Idx(an_u32)
 					eidx := ast.nodes.lhs[an]
 					fn_tok := Token_Idx(ast.extra_data[eidx])
@@ -865,7 +1092,11 @@ compile_dsl_to_plan :: proc(
 						if c.has_error {
 							return nil, c.err_msg, false
 						}
-					} else if aop != .Count {
+					} else if aop == .Count {
+						if arg_node != NODE_NONE {
+							return nil, "count() does not accept an argument", false
+						}
+					} else {
 						if arg_node == NODE_NONE {
 							return nil, "aggregation function requires a column name", false
 						}
@@ -890,16 +1121,20 @@ compile_dsl_to_plan :: proc(
 
 		case .Stage_Top:
 			lim, lok := strconv.parse_u64(token_text(&ast.tokens, Token_Idx(slhs)))
-			if !lok || lim == 0 {
-				return nil, "top(N) requires a positive integer limit", false
+			if !lok || lim == 0 || lim > u64(max(u32)) {
+				return nil, "top(N) requires a positive uint32 limit", false
 			}
 			hdr.limit = u32le(lim)
 			hdr.sort_desc = 1
 			if srhs != 0 {
 				pending_sort_name = token_text(&ast.tokens, Token_Idx(srhs))
 				has_pending_sort = true
-			} else if len(c.aggs) > 0 {
-				hdr.sort_col_idx = 0
+			} else {
+				has_pending_sort = false
+				pending_sort_name = ""
+				if len(c.aggs) > 0 {
+					hdr.sort_col_idx = 0
+				}
 			}
 
 		case .Stage_Sort:
@@ -909,8 +1144,8 @@ compile_dsl_to_plan :: proc(
 
 		case .Stage_Take:
 			lim, lok := strconv.parse_u64(token_text(&ast.tokens, Token_Idx(slhs)))
-			if !lok || lim == 0 {
-				return nil, "take(N) requires a positive integer limit", false
+			if !lok || lim == 0 || lim > u64(max(u32)) {
+				return nil, "take(N) requires a positive uint32 limit", false
 			}
 			hdr.limit = u32le(lim)
 			if Result_Mode(hdr.result_mode) == .Count {
@@ -984,7 +1219,10 @@ resolve_range_bound :: proc(tl: ^Token_List, tok: Token_Idx, now_ns: i64) -> (ns
 	if tl.tokens.tag[tok] == .Duration {
 		d, dok := parse_duration_ns(txt)
 		if !dok { return 0, false }
-		// Relative offsets like -2h resolve against now_ns.
+		// Relative offsets like -2h resolve against now_ns with overflow checks.
+		if (d > 0 && now_ns > max(i64)-d) || (d < 0 && now_ns < min(i64)-d) {
+			return 0, false
+		}
 		return now_ns + d, true
 	}
 	return strconv.parse_i64(txt)
@@ -1121,11 +1359,13 @@ format_expr :: proc(b: ^strings.Builder, p: ^Plan_View, idx: int) {
 		case .Bool:    strings.write_string(b, "true" if plan_lit_bool(p, u32(e.c)) else "false")
 		case .Int64:   fmt.sbprintf(b, "%d", plan_lit_i64(p, u32(e.c)))
 		case .Float64: fmt.sbprintf(b, "%g", plan_lit_f64(p, u32(e.c)))
-		case .String:  fmt.sbprintf(b, `"%s"`, plan_lit_str(p, u32(e.c)))
+		case .String:  write_escaped_quoted_str(b, plan_lit_str(p, u32(e.c)))
 		case .Trace16:
+			strings.write_string(b, "0x")
 			tid := plan_lit_trace16(p, u32(e.c))
 			for by in tid { fmt.sbprintf(b, "%02x", by) }
 		case .Span8:
+			strings.write_string(b, "0x")
 			sid := plan_lit_span8(p, u32(e.c))
 			for by in sid { fmt.sbprintf(b, "%02x", by) }
 		}

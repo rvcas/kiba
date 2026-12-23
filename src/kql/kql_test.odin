@@ -276,3 +276,155 @@ test_trigram_bloom_pruning_on_promoted_and_sparse_logs :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.stats.granules_scanned, u32(0))
 	}
 }
+
+@(test)
+test_kql_plan_validation_escaping_dict_guard_and_zero_trace :: proc(t: ^testing.T) {
+	// 1. plan_open rejects truncated buffer.
+	short_buf: [12]u8
+	_, tok := plan_open(short_buf[:])
+	testing.expect(t, !tok, "truncated KPLN buffer must be rejected")
+
+	// 2. plan_open rejects cyclic expression DAG.
+	{
+		buf := make([dynamic]u8)
+		defer delete(buf)
+		hdr := Plan_Header{
+			magic       = KPLN_MAGIC,
+			version     = u16le(KPLN_VERSION),
+			expr_count  = 1,
+			root_expr   = 0,
+			result_mode = u8(Result_Mode.Count),
+		}
+		expr := Plan_Expr{op = u8(Plan_Op.Not), a = 0} // self-cycle
+		hdr_bytes := ([^]u8)(&hdr)[:size_of(Plan_Header)]
+		expr_bytes := ([^]u8)(&expr)[:size_of(Plan_Expr)]
+		append(&buf, ..hdr_bytes)
+		append(&buf, ..expr_bytes)
+		_, cok := plan_open(buf[:])
+		testing.expect(t, !cok, "cyclic expr DAG must be rejected")
+	}
+
+	// 3. plan_open rejects expr chain deeper than MAX_EXPR_DEPTH (64).
+	{
+		DEPTH :: MAX_EXPR_DEPTH + 4
+		buf := make([dynamic]u8)
+		defer delete(buf)
+		hdr := Plan_Header{
+			magic       = KPLN_MAGIC,
+			version     = u16le(KPLN_VERSION),
+			expr_count  = u16le(DEPTH),
+			root_expr   = i16le(DEPTH - 1),
+			result_mode = u8(Result_Mode.Count),
+		}
+		hdr_bytes := ([^]u8)(&hdr)[:size_of(Plan_Header)]
+		append(&buf, ..hdr_bytes)
+		for i := 0; i < DEPTH; i += 1 {
+			e: Plan_Expr
+			if i == 0 {
+				e = Plan_Expr{op = u8(Plan_Op.Exists), field_kind = u8(Field_Kind.Env_Ts)}
+			} else {
+				e = Plan_Expr{op = u8(Plan_Op.Not), a = u32le(i - 1)}
+			}
+			eb := ([^]u8)(&e)[:size_of(Plan_Expr)]
+			append(&buf, ..eb)
+		}
+		_, dok := plan_open(buf[:])
+		testing.expect(t, !dok, "expr depth > MAX_EXPR_DEPTH must be rejected")
+	}
+
+	// 4. plan_open rejects Time_Bucket group with bucket_ns == 0.
+	{
+		buf := make([dynamic]u8)
+		defer delete(buf)
+		hdr := Plan_Header{
+			magic       = KPLN_MAGIC,
+			version     = u16le(KPLN_VERSION),
+			group_count = 1,
+			root_expr   = -1,
+			result_mode = u8(Result_Mode.Aggregate),
+		}
+		grp := Plan_Group{kind = u8(Group_Kind.Time_Bucket), bucket_ns = 0}
+		hdr_bytes := ([^]u8)(&hdr)[:size_of(Plan_Header)]
+		grp_bytes := ([^]u8)(&grp)[:size_of(Plan_Group)]
+		append(&buf, ..hdr_bytes)
+		append(&buf, ..grp_bytes)
+		_, bok := plan_open(buf[:])
+		testing.expect(t, !bok, "Time_Bucket with bucket_ns == 0 must be rejected")
+	}
+
+	// 5. format_kv_attrs escapes quotes, backslashes, and newlines cleanly.
+	{
+		pb := batch.payload_builder_init()
+		defer batch.payload_builder_destroy(&pb)
+		batch.payload_put_str(&pb, "body", "say \"hi\"\\line1\nline2")
+		formatted := format_kv_attrs(batch.payload_builder_bytes(&pb), context.allocator)
+		defer delete(formatted)
+		testing.expect_value(t, formatted, `body="say \"hi\"\\line1\nline2"`)
+	}
+
+	// 6. On a durable segment: sum(service) must NOT sum dict IDs, and all-zero trace_id must match.
+	tmp_dir, derr := os.make_directory_temp("", "kiba-kql-reg-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp must succeed")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+	opts := shard.shard_options_default()
+	opts.memtable_max_rows = 256
+	opts.sync_mode = .None
+	opts.write_opts.granule_rows = 16
+	opts.write_opts.promote_pct = 20
+
+	s, _, ok := shard.shard_open(tmp_dir, opts)
+	testing.expect(t, ok, "shard_open must succeed")
+	defer shard.shard_close(&s)
+
+	pb := batch.payload_builder_init()
+	defer batch.payload_builder_destroy(&pb)
+	base_ts: i64 = 1_735_000_000_000_000_000
+	zero_tid: [16]u8
+	nonzero_tid: [16]u8 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+
+	for i := 0; i < 64; i += 1 {
+		batch.payload_builder_reset(&pb)
+		batch.payload_put_str(&pb, "service", "checkout" if (i % 2 == 0) else "payments")
+		batch.payload_put_bool(&pb, "ok", i % 2 == 0)
+		tid := zero_tid if (i < 4) else nonzero_tid
+		testing.expect(
+			t,
+			shard.shard_append(
+				&s,
+				batch.Event_Envelope{
+					timestamp_ns = base_ts + i64(i) * 1_000_000_000,
+					shard_key    = u64(i),
+					kind         = .Log,
+					severity     = 9,
+					trace_id     = tid,
+				},
+				batch.payload_builder_bytes(&pb),
+			),
+			"shard_append must succeed",
+		)
+	}
+	testing.expect(t, shard.shard_flush(&s), "shard_flush must succeed")
+
+	now_ns := base_ts + 200 * 1_000_000_000
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | by(service) -> count(), sum(service), sum(ok)`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect(t, len(res.agg_rows) == 2, "expected 2 service groups")
+		for row in res.agg_rows {
+			testing.expect_value(t, row.values[0], f64(32))
+			testing.expect_value(t, row.values[1], f64(0)) // String dict IDs must never be summed
+			testing.expect_value(t, row.values[2], f64(0)) // Bool column must not be summed as numeric
+		}
+	}
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | trace_id == "00000000000000000000000000000000" | take(10)`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect_value(t, res.matched_rows, u64(4))
+		testing.expect_value(t, len(res.event_rows), 4)
+	}
+}

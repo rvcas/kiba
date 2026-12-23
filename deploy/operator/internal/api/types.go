@@ -32,7 +32,7 @@ type EngineSpec struct {
 	ImagePullPolicy  string `json:"imagePullPolicy,omitempty"`
 	SyncMode         string `json:"syncMode,omitempty"`
 	FlushInterval    string `json:"flushInterval,omitempty"`
-	CompactThreshold int32  `json:"compactThreshold,omitempty"`
+	CompactThreshold *int32 `json:"compactThreshold,omitempty"`
 	Retention        string `json:"retention,omitempty"`
 	StorageSize      string `json:"storageSize,omitempty"`
 	StorageClassName string `json:"storageClassName,omitempty"`
@@ -58,17 +58,18 @@ type KibaClusterSpec struct {
 }
 
 type KibaClusterStatus struct {
-	Phase                string   `json:"phase,omitempty"`
-	ObservedGeneration   int64    `json:"observedGeneration,omitempty"`
-	DesiredShards        int32    `json:"desiredShards,omitempty"`
-	ReadyShards          int32    `json:"readyShards,omitempty"`
-	DesiredGateways      int32    `json:"desiredGateways,omitempty"`
-	ReadyGateways        int32    `json:"readyGateways,omitempty"`
-	RebalancedShards     int32    `json:"rebalancedShards,omitempty"`
-	LastRebalanceTime    string   `json:"lastRebalanceTime,omitempty"`
-	LastRebalanceSummary string   `json:"lastRebalanceSummary,omitempty"`
-	ShardEndpoints       []string `json:"shardEndpoints,omitempty"`
-	Message              string   `json:"message,omitempty"`
+	Phase                       string   `json:"phase,omitempty"`
+	ObservedGeneration          int64    `json:"observedGeneration,omitempty"`
+	DesiredShards               int32    `json:"desiredShards,omitempty"`
+	ReadyShards                 int32    `json:"readyShards,omitempty"`
+	DesiredGateways             int32    `json:"desiredGateways,omitempty"`
+	ReadyGateways               int32    `json:"readyGateways,omitempty"`
+	RebalancedShards            int32    `json:"rebalancedShards,omitempty"`
+	RebalancedReplicationFactor int32    `json:"rebalancedReplicationFactor,omitempty"`
+	LastRebalanceTime           string   `json:"lastRebalanceTime,omitempty"`
+	LastRebalanceSummary        string   `json:"lastRebalanceSummary,omitempty"`
+	ShardEndpoints              []string `json:"shardEndpoints,omitempty"`
+	Message                     string   `json:"message,omitempty"`
 }
 
 type KibaCluster struct {
@@ -98,6 +99,9 @@ func (c *KibaCluster) WithDefaults() KibaCluster {
 	if out.Spec.Shards < 1 {
 		out.Spec.Shards = 1
 	}
+	if out.Spec.Shards > 64 {
+		out.Spec.Shards = 64
+	}
 	if out.Spec.ReplicationFactor < 1 {
 		out.Spec.ReplicationFactor = 1
 	}
@@ -113,8 +117,9 @@ func (c *KibaCluster) WithDefaults() KibaCluster {
 	if out.Spec.Engine.FlushInterval == "" {
 		out.Spec.Engine.FlushInterval = "30s"
 	}
-	if out.Spec.Engine.CompactThreshold == 0 {
-		out.Spec.Engine.CompactThreshold = 4
+	if out.Spec.Engine.CompactThreshold == nil {
+		def := int32(4)
+		out.Spec.Engine.CompactThreshold = &def
 	}
 	if out.Spec.Engine.StorageSize == "" {
 		out.Spec.Engine.StorageSize = "100Gi"

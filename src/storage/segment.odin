@@ -1,5 +1,7 @@
 package storage
 
+#assert(ODIN_ENDIAN == .Little)
+
 KSEG_MAGIC :: [4]u8{'K', 'S', 'E', 'G'}
 KSEG_FORMAT_VERSION :: u16(1)
 DEFAULT_GRANULE_ROWS :: u32(8192)
@@ -147,7 +149,7 @@ segment_header_valid :: proc(h: Segment_Header) -> bool {
 	if h.row_count > 0 && h.min_ts_ns > h.max_ts_ns {
 		return false
 	}
-	if h.row_count > 0 && h.granule_rows == 0 {
+	if h.row_count > 0 && (h.granule_rows == 0 || h.granule_rows > DEFAULT_GRANULE_ROWS) {
 		return false
 	}
 	return true

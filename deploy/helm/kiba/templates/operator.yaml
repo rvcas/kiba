@@ -7,10 +7,12 @@ metadata:
     {{- include "kiba.labels" . | nindent 4 }}
     app.kubernetes.io/component: operator
 ---
+{{- if .Values.operator.watchNamespace }}
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: {{ include "kiba.fullname" . }}-operator
+  namespace: {{ .Values.operator.watchNamespace }}
   labels:
     {{- include "kiba.labels" . | nindent 4 }}
     app.kubernetes.io/component: operator
@@ -20,26 +22,62 @@ rules:
     verbs: ["get", "list", "watch", "patch", "update"]
   - apiGroups: ["apps"]
     resources: ["statefulsets", "deployments"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
   - apiGroups: [""]
     resources: ["services"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "kiba.fullname" . }}-operator
+  namespace: {{ .Values.operator.watchNamespace }}
+  labels:
+    {{- include "kiba.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "kiba.fullname" . }}-operator
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kiba.fullname" . }}-operator
+    namespace: {{ .Release.Namespace }}
+{{- else }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "kiba.fullname" . }}-{{ .Release.Namespace }}-operator
+  labels:
+    {{- include "kiba.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+rules:
+  - apiGroups: ["kiba.dev"]
+    resources: ["kibaclusters", "kibaclusters/status"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets", "deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "kiba.fullname" . }}-operator
+  name: {{ include "kiba.fullname" . }}-{{ .Release.Namespace }}-operator
   labels:
     {{- include "kiba.labels" . | nindent 4 }}
     app.kubernetes.io/component: operator
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "kiba.fullname" . }}-operator
+  name: {{ include "kiba.fullname" . }}-{{ .Release.Namespace }}-operator
 subjects:
   - kind: ServiceAccount
     name: {{ include "kiba.fullname" . }}-operator
     namespace: {{ .Release.Namespace }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -35,7 +35,7 @@ export function Select<Value extends string>({
                 </BaseSelect.Icon>
             </BaseSelect.Trigger>
             <BaseSelect.Portal>
-                <BaseSelect.Positioner sideOffset={6} alignItemWithTrigger={false}>
+                <BaseSelect.Positioner data-component="select-positioner" sideOffset={6} alignItemWithTrigger={false}>
                     <BaseSelect.Popup data-component="select-popup">
                         {options.map((option) => (
                             <BaseSelect.Item key={option.value} value={option.value} data-component="select-item">

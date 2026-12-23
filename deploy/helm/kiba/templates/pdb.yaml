@@ -7,7 +7,7 @@ metadata:
     {{- include "kiba.labels" . | nindent 4 }}
     app.kubernetes.io/component: shard
 spec:
-  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "kiba.name" . }}

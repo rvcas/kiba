@@ -13,14 +13,55 @@ function readVar(name: string, fallback: string): string {
     return val || fallback;
 }
 
+const DEFAULT_HOVER_TEXT = 'Hover chart for bucket metrics';
+
 export function TimeSeriesChart({ points, themeKey }: { points: BucketPoint[]; themeKey: string }) {
     const wrapRef = useRef<HTMLDivElement | null>(null);
     const plotRef = useRef<uPlot | null>(null);
-    const [hoverText, setHoverText] = useState<string>('Hover chart for bucket metrics');
+    const roRef = useRef<ResizeObserver | null>(null);
+    const pointsRef = useRef<BucketPoint[]>(points);
+    const themeRef = useRef<string>(themeKey);
+    const [hoverText, setHoverText] = useState<string>(DEFAULT_HOVER_TEXT);
 
     useEffect(() => {
+        pointsRef.current = points;
+        setHoverText(DEFAULT_HOVER_TEXT);
+
         const host = wrapRef.current;
-        if (!host || points.length === 0) return;
+        if (!host) return;
+
+        if (points.length === 0) {
+            if (roRef.current) {
+                roRef.current.disconnect();
+                roRef.current = null;
+            }
+            if (plotRef.current) {
+                plotRef.current.destroy();
+                plotRef.current = null;
+            }
+            return;
+        }
+
+        const xs = points.map((p) => p.tsSec);
+        const counts = points.map((p) => p.count);
+        const errs = points.map((p) => p.errors);
+        const p99s = points.map((p) => p.p99Ms);
+        const data: uPlot.AlignedData = [xs, counts, errs, p99s];
+
+        if (plotRef.current && themeRef.current === themeKey) {
+            plotRef.current.setData(data);
+            return;
+        }
+
+        if (roRef.current) {
+            roRef.current.disconnect();
+            roRef.current = null;
+        }
+        if (plotRef.current) {
+            plotRef.current.destroy();
+            plotRef.current = null;
+        }
+        themeRef.current = themeKey;
 
         const accent = readVar('--kiba-accent', '#25d396');
         const accentFill = readVar('--kiba-accent-soft', 'rgba(37, 211, 150, 0.16)');
@@ -29,11 +70,6 @@ export function TimeSeriesChart({ points, themeKey }: { points: BucketPoint[]; t
         const rule = readVar('--kiba-rule', '#334155');
         const muted = readVar('--kiba-ink-muted', '#94a3b8');
 
-        const xs = points.map((p) => p.tsSec);
-        const counts = points.map((p) => p.count);
-        const errs = points.map((p) => p.errors);
-        const p99s = points.map((p) => p.p99Ms);
-
         const bars = uPlot.paths.bars?.({ size: [0.64, 48], radius: 0.25 });
 
         const width = Math.max(320, host.clientWidth - 24);
@@ -41,6 +77,7 @@ export function TimeSeriesChart({ points, themeKey }: { points: BucketPoint[]; t
             width,
             height: 176,
             padding: [10, 12, 0, 14],
+            legend: { show: false },
             cursor: {
                 drag: { x: false, y: false },
                 points: { size: 6 },
@@ -106,11 +143,11 @@ export function TimeSeriesChart({ points, themeKey }: { points: BucketPoint[]; t
                 setCursor: [
                     (u) => {
                         const idx = u.cursor.idx;
-                        if (idx === null || idx === undefined || !points[idx]) {
-                            setHoverText('Hover chart for bucket metrics');
+                        const pt = idx !== null && idx !== undefined ? pointsRef.current[idx] : undefined;
+                        if (!pt) {
+                            setHoverText(DEFAULT_HOVER_TEXT);
                             return;
                         }
-                        const pt = points[idx];
                         const ts = new Date(pt.tsSec * 1000).toLocaleTimeString([], {
                             hour12: false,
                             hour: '2-digit',
@@ -124,7 +161,6 @@ export function TimeSeriesChart({ points, themeKey }: { points: BucketPoint[]; t
             },
         };
 
-        const data: uPlot.AlignedData = [xs, counts, errs, p99s];
         const plot = new uPlot(opts, data, host);
         plotRef.current = plot;
 
@@ -134,13 +170,21 @@ export function TimeSeriesChart({ points, themeKey }: { points: BucketPoint[]; t
             plotRef.current.setSize({ width: nextW, height: 176 });
         });
         ro.observe(host);
-
-        return () => {
-            ro.disconnect();
-            plot.destroy();
-            plotRef.current = null;
-        };
+        roRef.current = ro;
     }, [points, themeKey]);
+
+    useEffect(() => {
+        return () => {
+            if (roRef.current) {
+                roRef.current.disconnect();
+                roRef.current = null;
+            }
+            if (plotRef.current) {
+                plotRef.current.destroy();
+                plotRef.current = null;
+            }
+        };
+    }, []);
 
     return (
         <div data-component="chart-panel">
@@ -153,6 +197,10 @@ export function TimeSeriesChart({ points, themeKey }: { points: BucketPoint[]; t
                         Events
                     </span>
                     <span data-slot="legend-item">
+                        <span data-slot="swatch" data-series="errors" />
+                        Errors
+                    </span>
+                    <span data-slot="legend-item">
                         <span data-slot="swatch" data-series="p99" />
                         P99 ms
                     </span>
@@ -161,7 +209,7 @@ export function TimeSeriesChart({ points, themeKey }: { points: BucketPoint[]; t
             <div data-slot="canvas-wrap" ref={wrapRef}>
                 {points.length === 0 && (
                     <div data-slot="empty">
-                        No time-bucketed points in this window — seed demo traffic or widen @window.
+                        No time-bucketed points in this window — widen @window or ingest telemetry.
                     </div>
                 )}
             </div>

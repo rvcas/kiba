@@ -43,9 +43,15 @@ Dict_Group_Agg :: struct {
 	counts:      []u64,
 	sums:        []i64,
 	maxs:        []i64,
+	owns_names:  bool,
 }
 
 dict_group_agg_destroy :: proc(a: ^Dict_Group_Agg, allocator := context.allocator) {
+	if a.owns_names {
+		for nm in a.group_names {
+			delete(nm, allocator)
+		}
+	}
 	delete(a.group_names, allocator)
 	delete(a.counts, allocator)
 	delete(a.sums, allocator)
@@ -172,14 +178,17 @@ scan_segment :: proc(
 			continue
 		}
 		if f.has_trace_id {
-			if gm.has_traces == 0 {
-				stats.granules_pruned += 1
-				continue
-			}
-			tb := storage.segment_granule_trace_bloom(r, g)
-			if len(tb) > 0 && !storage.bloom_may_contain(tb, trace_hash) {
-				stats.granules_pruned += 1
-				continue
+			tw := transmute([2]u64)f.trace_id
+			if (tw[0] | tw[1]) != 0 {
+				if gm.has_traces == 0 {
+					stats.granules_pruned += 1
+					continue
+				}
+				tb := storage.segment_granule_trace_bloom(r, g)
+				if len(tb) > 0 && !storage.bloom_may_contain(tb, trace_hash) {
+					stats.granules_pruned += 1
+					continue
+				}
 			}
 		}
 		if str_col_idx >= 0 && str_bloom_bpg > 0 {

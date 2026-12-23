@@ -23,7 +23,10 @@ export default defineConfig({
         tailwindcss(),
         {
             name: 'preserve-dist-gitkeep',
-            closeBundle() {
+            closeBundle(err?: Error) {
+                if (err) {
+                    return;
+                }
                 writeFileSync(resolve(distDir, '.gitkeep'), '');
             },
         },

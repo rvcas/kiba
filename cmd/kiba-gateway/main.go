@@ -5,13 +5,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"hash/fnv"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -24,6 +27,14 @@ import (
 	"github.com/rvcas/kiba/internal/ui"
 	"github.com/rvcas/kiba/internal/wire"
 )
+
+var errBodyTooLarge = errors.New("request body exceeds maximum allowed size")
+
+type gatewayConfig struct {
+	uiReadonly         bool
+	adminToken         string
+	disablePublicAdmin bool
+}
 
 type jsonEvent struct {
 	TimestampNS int64          `json:"timestamp_ns"`
@@ -71,6 +82,7 @@ func toWireEvent(je jsonEvent) wire.IngestEvent {
 	if ts == 0 {
 		ts = time.Now().UnixNano()
 	}
+	je.TimestampNS = ts
 	ev := wire.IngestEvent{
 		TimestampNS: ts,
 		ShardKey:    deriveShardKey(je),
@@ -93,17 +105,41 @@ func toWireEvent(je jsonEvent) wire.IngestEvent {
 	return ev
 }
 
-func readRequestBody(r *http.Request, limit int64) ([]byte, error) {
+func readRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var src io.Reader = r.Body
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
 		gz, err := gzip.NewReader(r.Body)
 		if err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				return nil, errBodyTooLarge
+			}
 			return nil, err
 		}
 		defer gz.Close()
 		src = gz
 	}
-	return io.ReadAll(io.LimitReader(src, limit))
+	data, err := io.ReadAll(io.LimitReader(src, limit+1))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return nil, errBodyTooLarge
+		}
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errBodyTooLarge
+	}
+	return data, nil
+}
+
+func writeReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBodyTooLarge) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -112,11 +148,112 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func makeAdminGuard(cfg gatewayConfig) func(http.HandlerFunc) http.HandlerFunc {
+	return func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if cfg.disablePublicAdmin {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin endpoints are disabled on this listener"})
+				return
+			}
+			if cfg.adminToken != "" {
+				auth := r.Header.Get("Authorization")
+				if !strings.HasPrefix(auth, "Bearer ") {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing bearer admin token"})
+					return
+				}
+				tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+				if tok == "" {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing bearer admin token"})
+					return
+				}
+				if subtle.ConstantTimeCompare([]byte(tok), []byte(cfg.adminToken)) != 1 {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid admin token"})
+					return
+				}
+			} else if cfg.uiReadonly {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin endpoints are disabled in readonly mode"})
+				return
+			}
+			next(w, r)
+		}
+	}
+}
+
+func registerAdminRoutes(mux *http.ServeMux, coord *cluster.Coordinator, guard func(http.HandlerFunc) http.HandlerFunc) {
+	mux.HandleFunc("POST /v1/admin/flush", guard(func(w http.ResponseWriter, _ *http.Request) {
+		if err := coord.FlushAll(); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "flushed"})
+	}))
+
+	mux.HandleFunc("POST /v1/admin/compact", guard(func(w http.ResponseWriter, _ *http.Request) {
+		counts, err := coord.CompactAll()
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "compacted", "compacted_per_shard": counts})
+	}))
+
+	// POST /v1/admin/rebalance migrates historical virtual buckets across newly added shards
+	// and repairs under-replicated virtual buckets after node recovery.
+	mux.HandleFunc("POST /v1/admin/rebalance", guard(func(w http.ResponseWriter, _ *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Minute))
+		res, err := coord.Rebalance()
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	// POST /v1/admin/drain migrates data off departing shards [target_shards..N) before scale-down.
+	mux.HandleFunc("POST /v1/admin/drain", guard(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Minute))
+		body, err := readRequestBody(w, r, 1<<20)
+		if err != nil {
+			writeReadError(w, err)
+			return
+		}
+		var req struct {
+			TargetShards int `json:"target_shards"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(body), &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if req.TargetShards < 1 || req.TargetShards >= coord.ShardCount() {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target_shards must be between 1 and shard_count-1"})
+			return
+		}
+		res, err := coord.Drain(req.TargetShards)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+}
+
+func newAdminHandler(coord *cluster.Coordinator, adminToken string) http.Handler {
+	mux := http.NewServeMux()
+	registerAdminRoutes(mux, coord, makeAdminGuard(gatewayConfig{adminToken: adminToken}))
+	return mux
+}
+
 func newHTTPHandler(coord *cluster.Coordinator, reg *metrics.Registry) http.Handler {
 	return newHTTPHandlerWithOpts(coord, reg, false)
 }
 
 func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, uiReadonly bool) http.Handler {
+	return newHTTPHandlerWithConfig(coord, reg, gatewayConfig{uiReadonly: uiReadonly})
+}
+
+func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry, cfg gatewayConfig) http.Handler {
 	if reg == nil {
 		reg = metrics.NewRegistry()
 	}
@@ -130,7 +267,7 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 	})
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		shards := coord.Health()
+		shards := coord.HealthWithTimeout(1 * time.Second)
 		healthy := make([]bool, len(shards))
 		allHealthy := true
 		for i, s := range shards {
@@ -163,15 +300,15 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", metrics.ContentType)
 		w.WriteHeader(http.StatusOK)
-		reg.WritePrometheus(w, coord.Health())
+		reg.WritePrometheus(w, coord.HealthWithTimeout(1*time.Second))
 	})
 
 	// POST /v1/ingest accepts either a JSON array of events or newline-delimited JSON (NDJSON).
 	mux.HandleFunc("POST /v1/ingest", func(w http.ResponseWriter, r *http.Request) {
-		body, err := readRequestBody(r, 64<<20)
+		body, err := readRequestBody(w, r, 64<<20)
 		if err != nil {
 			reg.RecordIngest("kiba", 0, err)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeReadError(w, err)
 			return
 		}
 		trimmed := bytes.TrimSpace(body)
@@ -233,10 +370,10 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 	) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			isProto := otlp.IsProtobufContentType(r.Header.Get("Content-Type"))
-			body, err := readRequestBody(r, 64<<20)
+			body, err := readRequestBody(w, r, 64<<20)
 			if err != nil {
 				reg.RecordIngest(protocol, 0, err)
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				writeReadError(w, err)
 				return
 			}
 			var events []wire.IngestEvent
@@ -274,13 +411,26 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 	mux.HandleFunc("POST /v1/traces", handleOTLP("otlp_traces", otlp.DecodeTraces, otlp.DecodeTracesProto))
 	mux.HandleFunc("POST /v1/metrics", handleOTLP("otlp_metrics", otlp.DecodeMetrics, otlp.DecodeMetricsProto))
 
+	writeQueryErr := func(w http.ResponseWriter, err error) {
+		var srvErr *wire.ServerError
+		if errors.As(err, &srvErr) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "quorum") || strings.Contains(strings.ToLower(err.Error()), "unavailable") {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	}
+
 	// POST /v1/query accepts raw KQL DSL (text/plain) or {"dsl":"...", "now_ns":...}.
 	mux.HandleFunc("POST /v1/query", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		body, err := readRequestBody(r, 1<<20)
+		body, err := readRequestBody(w, r, 1<<20)
 		if err != nil {
 			reg.RecordQuery("dsl", time.Since(start), 0, wire.ScanStats{}, err)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeReadError(w, err)
 			return
 		}
 		trimmed := bytes.TrimSpace(body)
@@ -310,7 +460,7 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 		resp, err := coord.QueryDSL(dsl, nowNS)
 		if err != nil {
 			reg.RecordQuery("dsl", time.Since(start), 0, wire.ScanStats{}, err)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeQueryErr(w, err)
 			return
 		}
 		reg.RecordQuery("dsl", time.Since(start), resp.MatchedRows, resp.Stats, nil)
@@ -320,8 +470,13 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 	// POST /v1/query/plan accepts canonical KPLN v1 binary plans directly from SDKs (zero parsing!).
 	mux.HandleFunc("POST /v1/query/plan", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		planBytes, err := readRequestBody(r, 1<<20)
-		if err != nil || len(planBytes) == 0 {
+		planBytes, err := readRequestBody(w, r, 1<<20)
+		if err != nil {
+			reg.RecordQuery("plan", time.Since(start), 0, wire.ScanStats{}, err)
+			writeReadError(w, err)
+			return
+		}
+		if len(planBytes) == 0 {
 			reg.RecordQuery("plan", time.Since(start), 0, wire.ScanStats{}, io.EOF)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty KPLN plan body"})
 			return
@@ -329,44 +484,18 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 		resp, err := coord.QueryPlan(planBytes)
 		if err != nil {
 			reg.RecordQuery("plan", time.Since(start), 0, wire.ScanStats{}, err)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeQueryErr(w, err)
 			return
 		}
 		reg.RecordQuery("plan", time.Since(start), resp.MatchedRows, resp.Stats, nil)
 		writeJSON(w, http.StatusOK, resp)
 	})
 
-	mux.HandleFunc("POST /v1/admin/flush", func(w http.ResponseWriter, _ *http.Request) {
-		if err := coord.FlushAll(); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "flushed"})
-	})
-
-	mux.HandleFunc("POST /v1/admin/compact", func(w http.ResponseWriter, _ *http.Request) {
-		counts, err := coord.CompactAll()
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "compacted", "compacted_per_shard": counts})
-	})
-
-	// POST /v1/admin/rebalance migrates historical virtual buckets across newly added shards
-	// and repairs under-replicated virtual buckets after node recovery.
-	mux.HandleFunc("POST /v1/admin/rebalance", func(w http.ResponseWriter, _ *http.Request) {
-		res, err := coord.Rebalance()
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, res)
-	})
+	registerAdminRoutes(mux, coord, makeAdminGuard(cfg))
 
 	// GET /v1/ui/status returns live shard health, 64-vbucket placement ring, gateway counters, and UI read-only mode.
 	mux.HandleFunc("GET /v1/ui/status", func(w http.ResponseWriter, _ *http.Request) {
-		shards := coord.Health()
+		shards := coord.HealthWithTimeout(1 * time.Second)
 		healthy := make([]bool, len(shards))
 		allHealthy := true
 		for i, s := range shards {
@@ -393,7 +522,7 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":             status,
-			"readonly":           uiReadonly,
+			"readonly":           cfg.uiReadonly,
 			"replication_factor": coord.ReplicationFactor(),
 			"shards":             shards,
 			"ring":               ring,
@@ -409,10 +538,12 @@ func newHTTPHandlerWithOpts(coord *cluster.Coordinator, reg *metrics.Registry, u
 
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
+	adminAddr := flag.String("admin-addr", "", "Optional dedicated HTTP listen address for /v1/admin/* (disables admin routes on -addr)")
+	adminToken := flag.String("admin-token", os.Getenv("KIBA_ADMIN_TOKEN"), "Optional bearer token required for POST /v1/admin/* (falls back to KIBA_ADMIN_TOKEN)")
 	shardsFlag := flag.String("shards", "127.0.0.1:9100", "Comma-separated Odin shard host:port addresses")
 	rf := flag.Int("rf", 1, "Replication factor per virtual bucket (1..N)")
 	timeout := flag.Duration("timeout", 15*time.Second, "Per-shard RPC timeout")
-	uiReadonly := flag.Bool("ui-readonly", false, "Hide destructive admin actions (Flush/Compact/Rebalance/Seed) in the embedded Web UI")
+	uiReadonly := flag.Bool("ui-readonly", false, "Hide destructive admin actions and block unauthenticated /v1/admin/* requests")
 	flag.Parse()
 
 	var shardAddrs []string
@@ -430,23 +561,54 @@ func main() {
 
 	reg := metrics.NewRegistry()
 	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           newHTTPHandlerWithOpts(coord, reg, *uiReadonly),
+		Addr: *addr,
+		Handler: newHTTPHandlerWithConfig(coord, reg, gatewayConfig{
+			uiReadonly:         *uiReadonly,
+			adminToken:         *adminToken,
+			disablePublicAdmin: *adminAddr != "",
+		}),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	var adminSrv *http.Server
+	if *adminAddr != "" {
+		adminSrv = &http.Server{
+			Addr:              *adminAddr,
+			Handler:           newAdminHandler(coord, *adminToken),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      5 * time.Minute,
+			IdleTimeout:       120 * time.Second,
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	go func() {
-		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d ui-readonly=%v", *addr, shardAddrs, coord.ReplicationFactor(), *uiReadonly)
+		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d ui-readonly=%v admin-addr=%q admin-auth=%v",
+			*addr, shardAddrs, coord.ReplicationFactor(), *uiReadonly, *adminAddr, *adminToken != "")
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
 	}()
+	if adminSrv != nil {
+		go func() {
+			log.Printf("kiba-gateway admin listener on %s", *adminAddr)
+			if err := adminSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("admin server error: %v", err)
+			}
+		}()
+	}
 
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	if adminSrv != nil {
+		_ = adminSrv.Shutdown(shutdownCtx)
+	}
 }

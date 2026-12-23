@@ -1,0 +1,7 @@
+.git
+bin/
+data/
+ui/node_modules/
+internal/ui/dist/
+*.kseg
+*.kwal

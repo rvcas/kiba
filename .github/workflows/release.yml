@@ -21,8 +21,41 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  build-ui:
+    name: Build Embedded Web UI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Install dependencies and build UI bundle
+        run: |
+          set -euo pipefail
+          cd ui
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Upload UI bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiba-ui-dist
+          path: internal/ui/dist/
+
   build-binaries:
     name: Build Linux Binaries (${{ matrix.arch }})
+    needs: [build-ui]
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +68,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Download embedded UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: kiba-ui-dist
+          path: internal/ui/dist
 
       - name: Resolve release tag
         id: meta

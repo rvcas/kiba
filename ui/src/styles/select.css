@@ -40,8 +40,11 @@
         }
     }
 
-    [data-component='select-popup'] {
+    [data-component='select-positioner'] {
         z-index: 60;
+    }
+
+    [data-component='select-popup'] {
         min-width: max(var(--anchor-width), 8.5rem);
         padding: var(--spacing);
         border: 1px solid var(--color-rule);

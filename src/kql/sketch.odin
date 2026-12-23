@@ -1,5 +1,7 @@
 package kql
 
+import "core:math"
+
 // Log_Sketch is a fixed-memory, L1-resident, mergeable IEEE-754 bit-shift logarithmic histogram
 // for streaming p50 / p95 / p99 / p999 quantiles with zero heap allocations and zero math.log calls.
 //
@@ -27,7 +29,12 @@ sketch_init :: #force_inline proc() -> Log_Sketch {
 }
 
 // sketch_add inserts a sample in ~2 nanoseconds using a single IEEE-754 bit subtraction & shift.
+// Non-finite samples (NaN, +/-Inf) are ignored so quantiles and min/max stay well-defined.
 sketch_add :: #force_inline proc(s: ^Log_Sketch, val: f64) {
+	bits := transmute(u64)val
+	if (bits & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 {
+		return
+	}
 	if s.count == 0 {
 		s.min_val = val
 		s.max_val = val
@@ -42,7 +49,6 @@ sketch_add :: #force_inline proc(s: ^Log_Sketch, val: f64) {
 		return
 	}
 
-	bits := transmute(u64)val
 	if bits < SKETCH_BASE_BITS {
 		s.zero_count += 1
 		return
@@ -53,7 +59,9 @@ sketch_add :: #force_inline proc(s: ^Log_Sketch, val: f64) {
 		s.over_count += 1
 		return
 	}
-	s.buckets[idx] += 1
+	if s.buckets[idx] < max(u32) {
+		s.buckets[idx] += 1
+	}
 }
 
 // sketch_merge losslessly merges src into dst (for parallel/multi-shard scatter-gather).
@@ -71,7 +79,8 @@ sketch_merge :: proc(dst: ^Log_Sketch, src: ^Log_Sketch) {
 	if src.min_val < dst.min_val { dst.min_val = src.min_val }
 	if src.max_val > dst.max_val { dst.max_val = src.max_val }
 	for i := 0; i < SKETCH_BUCKETS; i += 1 {
-		dst.buckets[i] += src.buckets[i]
+		sum := u64(dst.buckets[i]) + u64(src.buckets[i])
+		dst.buckets[i] = max(u32) if sum > u64(max(u32)) else u32(sum)
 	}
 }
 
@@ -87,13 +96,16 @@ sketch_quantile :: proc(s: ^Log_Sketch, q: f64) -> f64 {
 		return s.max_val
 	}
 
-	target := u64(q * f64(s.count))
+	target := u64(math.ceil(q * f64(s.count)))
 	if target < 1 {
 		target = 1
 	}
 
 	acc := s.zero_count
 	if acc >= target {
+		if s.max_val <= 0 && s.min_val < s.max_val {
+			return s.min_val + q*(s.max_val-s.min_val)
+		}
 		return s.min_val
 	}
 

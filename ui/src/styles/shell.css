@@ -17,12 +17,34 @@
             border-inline: 1px dashed var(--color-rule);
         }
 
-        [data-slot='main'] {
+        [data-main] {
             flex: 1;
             display: flex;
             flex-direction: column;
             min-height: 0;
         }
+    }
+
+    [data-component='disconnect-banner'] {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: calc(var(--spacing) * 3);
+        padding: calc(var(--spacing) * 2) calc(var(--spacing) * 5);
+        border-bottom: 1px solid color-mix(in oklch, var(--color-crimson) 45%, var(--color-rule));
+        background: color-mix(in oklch, var(--color-crimson-soft) 55%, var(--color-surface));
+        color: var(--color-ink);
+        font-family: var(--font-mono);
+        font-size: var(--text-xs);
+    }
+
+    [data-component='error-boundary'] {
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        padding: calc(var(--spacing) * 6);
+        background: var(--color-canvas);
+        color: var(--color-ink);
     }
 
     [data-component='topbar'] {

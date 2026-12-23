@@ -61,7 +61,20 @@ func newMockK8sServer(t *testing.T) (*mockK8sServer, *httptest.Server) {
 				resp[k] = v
 			}
 			if rdy, has := m.ready[p]; has {
-				resp["status"] = map[string]any{"readyReplicas": rdy}
+				gen := int64(1)
+				if meta, ok := obj["metadata"].(map[string]any); ok {
+					if g, ok := meta["generation"].(int64); ok && g > 0 {
+						gen = g
+					}
+				}
+				resp["status"] = map[string]any{
+					"observedGeneration": gen,
+					"replicas":           rdy,
+					"readyReplicas":      rdy,
+					"availableReplicas":  rdy,
+					"updatedReplicas":    rdy,
+					"currentReplicas":    rdy,
+				}
 			}
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(resp)
@@ -105,6 +118,8 @@ func newMockK8sServer(t *testing.T) (*mockK8sServer, *httptest.Server) {
 	return m, srv
 }
 
+func int32Ptr(v int32) *int32 { return &v }
+
 func TestReconcileClusterCreateReadyAndScale(t *testing.T) {
 	mock, srv := newMockK8sServer(t)
 	defer srv.Close()
@@ -126,7 +141,7 @@ func TestReconcileClusterCreateReadyAndScale(t *testing.T) {
 			ReplicationFactor: 2,
 			Engine: api.EngineSpec{
 				FlushInterval:    "15s",
-				CompactThreshold: 6,
+				CompactThreshold: int32Ptr(6),
 				Retention:        "14d",
 			},
 			Gateway: api.GatewaySpec{
@@ -295,4 +310,133 @@ func containsArg(args []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestOperatorScaleDownDrainAndRFChange(t *testing.T) {
+	mock, srv := newMockK8sServer(t)
+	defer srv.Close()
+
+	client := k8s.NewClient(srv.URL, "test-token", srv.Client())
+	ctx := context.Background()
+
+	origReb := TriggerRebalance
+	origDrain := TriggerDrain
+	defer func() {
+		TriggerRebalance = origReb
+		TriggerDrain = origDrain
+	}()
+
+	var drainCalls int
+	var lastDrainTarget int
+	var rebCalls int
+	var rebShardsOnline int
+
+	TriggerDrain = func(_ context.Context, _ string, targetShards int) (DrainReport, error) {
+		drainCalls++
+		lastDrainTarget = targetShards
+		return DrainReport{Status: "drained", TargetShards: targetShards, RowsCopied: 120, RowsPruned: 120}, nil
+	}
+	TriggerRebalance = func(_ context.Context, _ string) (RebalanceReport, error) {
+		rebCalls++
+		return RebalanceReport{Status: "rebalanced", ShardsOnline: rebShardsOnline, VBucketsCopied: 32, RowsCopied: 240, RowsPruned: 0}, nil
+	}
+
+	cluster := api.KibaCluster{
+		APIVersion: api.APIVersion,
+		Kind:       api.Kind,
+		Metadata:   api.ObjectMeta{Name: "ha", Namespace: "kiba-ns", UID: "uid-ha", Generation: 1},
+		Spec: api.KibaClusterSpec{
+			Shards:            3,
+			ReplicationFactor: 1,
+			Engine: api.EngineSpec{
+				CompactThreshold: int32Ptr(0), // explicit 0 disables compaction (must NOT default to 4!)
+			},
+			Gateway: api.GatewaySpec{Replicas: 1},
+		},
+	}
+
+	stsPath := "/apis/apps/v1/namespaces/kiba-ns/statefulsets/ha-shard"
+	gwPath := "/apis/apps/v1/namespaces/kiba-ns/deployments/ha-gateway"
+	mock.mu.Lock()
+	mock.ready[stsPath] = 3
+	mock.ready[gwPath] = 1
+	mock.mu.Unlock()
+
+	// 1. Bootstrap Ready at 3 shards, RF=1, explicit --compact-threshold 0.
+	st1, err := ReconcileCluster(ctx, client, cluster)
+	if err != nil {
+		t.Fatalf("bootstrap ReconcileCluster failed: %v", err)
+	}
+	stsArgs := extractContainerArgs(t, mock.objects[stsPath])
+	foundCT := false
+	for i := 0; i < len(stsArgs)-1; i++ {
+		if stsArgs[i] == "--compact-threshold" {
+			foundCT = true
+			if stsArgs[i+1] != "0" {
+				t.Fatalf("expected explicit --compact-threshold 0, got %s", stsArgs[i+1])
+			}
+		}
+	}
+	if !foundCT {
+		t.Fatalf("missing --compact-threshold arg in %v", stsArgs)
+	}
+	if st1.Phase != "Ready" || st1.RebalancedShards != 3 || st1.RebalancedReplicationFactor != 1 {
+		t.Fatalf("unexpected bootstrap status: %+v", st1)
+	}
+
+	// 2. Scale down 3 -> 2: MUST keep StatefulSet at 3 replicas while calling TriggerDrain(target=2).
+	cluster.Spec.Shards = 2
+	cluster.Status = st1
+	st2, err := ReconcileCluster(ctx, client, cluster)
+	if err != nil {
+		t.Fatalf("drain ReconcileCluster failed: %v", err)
+	}
+	if drainCalls != 1 || lastDrainTarget != 2 {
+		t.Fatalf("expected 1 drain call targeting 2 shards, got calls=%d target=%d", drainCalls, lastDrainTarget)
+	}
+	if got := mock.objects[stsPath]["spec"].(map[string]any)["replicas"]; got != float64(3) {
+		t.Fatalf("expected StatefulSet kept at 3 replicas during drain phase, got %v", got)
+	}
+	if st2.Phase != "Draining" || st2.RebalancedShards != 2 {
+		t.Fatalf("expected Phase=Draining with RebalancedShards=2 after drain, got %+v", st2)
+	}
+
+	// 3. Next tick shrinks StatefulSet to 2 replicas and waits for convergence.
+	mock.mu.Lock()
+	mock.ready[stsPath] = 2
+	mock.mu.Unlock()
+	cluster.Status = st2
+	st3, err := ReconcileCluster(ctx, client, cluster)
+	if err != nil {
+		t.Fatalf("post-drain ReconcileCluster failed: %v", err)
+	}
+	if got := mock.objects[stsPath]["spec"].(map[string]any)["replicas"]; got != float64(2) {
+		t.Fatalf("expected StatefulSet shrunk to 2 after drain, got %v", got)
+	}
+	if st3.Phase != "Ready" || drainCalls != 1 || rebCalls != 0 {
+		t.Fatalf("expected Ready after shrink with no extra drain/rebalance, got st=%+v drain=%d reb=%d", st3, drainCalls, rebCalls)
+	}
+
+	// 4. Increase RF 1 -> 2 on 2-shard cluster -> must trigger rebalance and update RebalancedReplicationFactor.
+	rebShardsOnline = 2
+	cluster.Spec.ReplicationFactor = 2
+	cluster.Status = st3
+	st4, err := ReconcileCluster(ctx, client, cluster)
+	if err != nil {
+		t.Fatalf("RF change ReconcileCluster failed: %v", err)
+	}
+	if rebCalls != 1 || st4.RebalancedReplicationFactor != 2 || st4.Phase != "Ready" {
+		t.Fatalf("expected RF rebalance completion, got st=%+v rebCalls=%d", st4, rebCalls)
+	}
+
+	// 5. Spec RF > shards (e.g. 3 > 2) clamps desiredRF to 2 and does NOT loop rebalancing.
+	cluster.Spec.ReplicationFactor = 3
+	cluster.Status = st4
+	st5, err := ReconcileCluster(ctx, client, cluster)
+	if err != nil {
+		t.Fatalf("clamped RF ReconcileCluster failed: %v", err)
+	}
+	if rebCalls != 1 || st5.RebalancedReplicationFactor != 2 {
+		t.Fatalf("expected no extra rebalance when RF clamped to shards, got st=%+v rebCalls=%d", st5, rebCalls)
+	}
 }

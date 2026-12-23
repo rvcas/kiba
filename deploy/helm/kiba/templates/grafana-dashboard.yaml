@@ -82,7 +82,7 @@ data:
           "gridPos": {"x": 0, "y": 16, "w": 6, "h": 6},
           "targets": [
             {
-              "expr": "sum(kiba_shard_up)",
+              "expr": "sum(max by (shard) (kiba_shard_up))",
               "legendFormat": "shards up"
             }
           ]
@@ -94,8 +94,12 @@ data:
           "gridPos": {"x": 6, "y": 16, "w": 9, "h": 6},
           "targets": [
             {
-              "expr": "kiba_shard_rows + kiba_shard_memtable_rows",
+              "expr": "max by (shard) (kiba_shard_rows + kiba_shard_memtable_rows)",
               "legendFormat": "{{`{{shard}}`}}"
+            },
+            {
+              "expr": "sum(max by (shard) (kiba_shard_rows + kiba_shard_memtable_rows))",
+              "legendFormat": "total"
             }
           ]
         },
@@ -106,11 +110,11 @@ data:
           "gridPos": {"x": 15, "y": 16, "w": 9, "h": 6},
           "targets": [
             {
-              "expr": "kiba_shard_disk_bytes",
+              "expr": "max by (shard) (kiba_shard_disk_bytes)",
               "legendFormat": "bytes ({{`{{shard}}`}})"
             },
             {
-              "expr": "kiba_shard_segments",
+              "expr": "max by (shard, level) (kiba_shard_segments)",
               "legendFormat": "{{`{{level}}`}} segs ({{`{{shard}}`}})"
             }
           ]

@@ -104,6 +104,11 @@
                 background: var(--color-accent-soft);
             }
 
+            &:focus-visible {
+                outline: 2px solid var(--color-accent);
+                outline-offset: 2px;
+            }
+
             &[data-active] {
                 border-color: color-mix(in oklch, var(--color-accent) 55%, var(--color-rule));
                 color: var(--color-accent);
@@ -200,6 +205,10 @@
                 background: var(--color-accent);
             }
 
+            &[data-series='errors'] {
+                background: var(--color-crimson);
+            }
+
             &[data-series='p99'] {
                 background: var(--color-cyan);
             }
@@ -293,6 +302,14 @@
             letter-spacing: 0.05em;
             text-align: left;
             white-space: nowrap;
+
+            &[data-align='left'] {
+                text-align: left;
+            }
+
+            &[data-align='right'] {
+                text-align: right;
+            }
         }
 
         tbody tr {
@@ -307,6 +324,12 @@
                 cursor: pointer;
 
                 &:hover {
+                    background: color-mix(in oklch, var(--color-accent-soft) 50%, var(--color-surface));
+                }
+
+                &:focus-visible {
+                    outline: 2px solid var(--color-accent);
+                    outline-offset: -2px;
                     background: color-mix(in oklch, var(--color-accent-soft) 50%, var(--color-surface));
                 }
             }
@@ -375,6 +398,11 @@
             &:hover {
                 border-color: var(--color-cyan);
             }
+
+            &:focus-visible {
+                outline: 2px solid var(--color-accent);
+                outline-offset: 2px;
+            }
         }
 
         [data-slot='filter-link'] {
@@ -392,6 +420,11 @@
                 color: var(--color-accent);
                 text-decoration: underline;
             }
+
+            &:focus-visible {
+                outline: 2px solid var(--color-accent);
+                outline-offset: 2px;
+            }
         }
     }
 
@@ -406,6 +439,10 @@
         border-radius: var(--radius-xl);
         background: var(--color-surface);
         text-align: center;
+
+        &[data-compact] {
+            padding: calc(var(--spacing) * 6) calc(var(--spacing) * 4);
+        }
 
         [data-slot='title'] {
             font-size: var(--text-base);

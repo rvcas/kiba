@@ -27,6 +27,7 @@ type Registry struct {
 
 	queriesDSL         atomic.Uint64
 	queriesPlan        atomic.Uint64
+	queriesOK          atomic.Uint64
 	queryDSLErrors     atomic.Uint64
 	queryPlanErrors    atomic.Uint64
 	queryDurationNS    atomic.Uint64
@@ -85,6 +86,7 @@ func (r *Registry) RecordQuery(queryType string, dur time.Duration, matched uint
 			return
 		}
 	}
+	r.queriesOK.Add(1)
 	if dur > 0 {
 		r.queryDurationNS.Add(uint64(dur.Nanoseconds()))
 	}
@@ -115,7 +117,7 @@ func (r *Registry) Snapshot() Snapshot {
 	plan := r.queriesPlan.Load()
 	dslErr := r.queryDSLErrors.Load()
 	planErr := r.queryPlanErrors.Load()
-	okQueries := (dsl - dslErr) + (plan - planErr)
+	okQueries := r.queriesOK.Load()
 	avgMS := 0.0
 	if okQueries > 0 {
 		avgMS = (float64(r.queryDurationNS.Load()) / 1e6) / float64(okQueries)
@@ -175,7 +177,7 @@ func (r *Registry) WritePrometheus(w io.Writer, shards []wire.ShardHealth) {
 	fmt.Fprintf(&b, "kiba_gateway_query_errors_total{type=\"dsl\"} %d\n", dslErr)
 	fmt.Fprintf(&b, "kiba_gateway_query_errors_total{type=\"plan\"} %d\n", planErr)
 
-	okQueries := (dslCount - dslErr) + (planCount - planErr)
+	okQueries := r.queriesOK.Load()
 	durSec := float64(r.queryDurationNS.Load()) / 1e9
 	b.WriteString("# HELP kiba_gateway_query_duration_seconds Total query execution duration in seconds.\n")
 	b.WriteString("# TYPE kiba_gateway_query_duration_seconds summary\n")

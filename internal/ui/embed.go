@@ -26,9 +26,12 @@ const fallbackHTML = `<!doctype html>
 func Handler() http.Handler {
 	sub, err := fs.Sub(distFS, "dist")
 	if err != nil {
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(fallbackHTML))
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isAPIRoute(r.URL.Path) {
+				writeNotFoundJSON(w)
+				return
+			}
+			serveFallback(w)
 		})
 	}
 
@@ -36,14 +39,24 @@ func Handler() http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if isAPIRoute(r.URL.Path) {
+			writeNotFoundJSON(w)
+			return
+		}
+		if hasDotSegment(clean) {
+			http.NotFound(w, r)
+			return
+		}
 		if !hasIndex {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(fallbackHTML))
+			if strings.HasPrefix(clean, "assets/") {
+				http.NotFound(w, r)
+				return
+			}
+			serveFallback(w)
 			return
 		}
 
-		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 		if clean == "" || clean == "." || clean == "index.html" {
 			serveIndex(w, indexBytes)
 			return
@@ -61,9 +74,40 @@ func Handler() http.Handler {
 			}
 		}
 
+		if strings.HasPrefix(clean, "assets/") {
+			http.NotFound(w, r)
+			return
+		}
+
 		// SPA client-side route fallback.
 		serveIndex(w, indexBytes)
 	})
+}
+
+func isAPIRoute(p string) bool {
+	return p == "/v1" || strings.HasPrefix(p, "/v1/")
+}
+
+func hasDotSegment(clean string) bool {
+	for _, seg := range strings.Split(clean, "/") {
+		if strings.HasPrefix(seg, ".") && seg != "." {
+			return true
+		}
+	}
+	return false
+}
+
+func writeNotFoundJSON(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = w.Write([]byte(`{"error":"not found"}`))
+}
+
+func serveFallback(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(fallbackHTML))
 }
 
 func readEmbeddedFile(fsys fs.FS, name string) ([]byte, bool) {

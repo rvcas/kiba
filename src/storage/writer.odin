@@ -116,18 +116,33 @@ segment_encode_batch :: proc(
 	cfg := opts
 	if cfg.granule_rows == 0 {
 		cfg.granule_rows = DEFAULT_GRANULE_ROWS
+	} else if cfg.granule_rows > DEFAULT_GRANULE_ROWS {
+		cfg.granule_rows = DEFAULT_GRANULE_ROWS
 	}
 	if cfg.max_promoted_cols == 0 {
 		cfg.max_promoted_cols = MAX_PROMOTED_COLS
 	}
+	round_pow2_u32 :: proc(v: u32) -> u32 {
+		p: u32 = 1
+		for p < v && p < (u32(1) << 30) {
+			p <<= 1
+		}
+		return p
+	}
 	if cfg.trace_bloom_blocks == 0 {
 		cfg.trace_bloom_blocks = DEFAULT_TRACE_BLOOM_BLOCKS
+	} else {
+		cfg.trace_bloom_blocks = round_pow2_u32(cfg.trace_bloom_blocks)
 	}
 	if cfg.trigram_bloom_blocks == 0 {
 		cfg.trigram_bloom_blocks = DEFAULT_TRIGRAM_BLOOM_BLOCKS
+	} else {
+		cfg.trigram_bloom_blocks = round_pow2_u32(cfg.trigram_bloom_blocks)
 	}
 	if cfg.str_bloom_blocks == 0 {
 		cfg.str_bloom_blocks = DEFAULT_STR_BLOOM_BLOCKS
+	} else {
+		cfg.str_bloom_blocks = u16(min(round_pow2_u32(u32(cfg.str_bloom_blocks)), u32(32768)))
 	}
 
 	n := int(b.count)
@@ -419,6 +434,8 @@ segment_encode_batch :: proc(
 					case .Bool:
 						if f.value.bool_val {
 							bitset_set(c.bool_bits, row)
+						} else {
+							bitset_clear(c.bool_bits, row)
 						}
 					case .String:
 						next_id := u32(len(c.dict_offsets) - 1)
@@ -633,39 +650,28 @@ segment_encode_batch :: proc(
 			for g := 0; g < gran_count; g += 1 {
 				r0 := g * gran_rows
 				r1 := min(n, r0 + gran_rows)
-				rc := r1 - r0
 				zmin: f64 = 0
 				zmax: f64 = 0
 				has_v: u8 = 0
-				if bitset_all_set(c.presence, r0, rc) {
-					has_v = 1
-					vals := c.f64_vals[r0:r1]
-					zmin = vals[0]
-					zmax = vals[0]
-					for v in vals[1:] {
+				all_present := bitset_all_set(c.presence, r0, r1 - r0)
+				for r := r0; r < r1; r += 1 {
+					if !all_present && !bitset_get(c.presence, r) {
+						continue
+					}
+					v := c.f64_vals[r]
+					if v != v { // NaN check without extra import
+						continue
+					}
+					if has_v == 0 {
+						zmin = v
+						zmax = v
+						has_v = 1
+					} else {
 						if v < zmin {
 							zmin = v
 						}
 						if v > zmax {
 							zmax = v
-						}
-					}
-				} else {
-					for r := r0; r < r1; r += 1 {
-						if bitset_get(c.presence, r) {
-							v := c.f64_vals[r]
-							if has_v == 0 {
-								zmin = v
-								zmax = v
-								has_v = 1
-							} else {
-								if v < zmin {
-									zmin = v
-								}
-								if v > zmax {
-									zmax = v
-								}
-							}
 						}
 					}
 				}

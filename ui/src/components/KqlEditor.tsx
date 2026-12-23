@@ -1,3 +1,4 @@
+import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
 import { EditorState, Prec } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
@@ -8,8 +9,11 @@ const kqlLanguage = StreamLanguage.define({
     token(stream) {
         if (stream.eatSpace()) return null;
 
-        if (stream.match(/^@[0-9a-zA-Z_]+/)) {
+        if (stream.match(/^@(?:\[[^\]]*\]|[0-9a-zA-Z_]+)/)) {
             return 'meta';
+        }
+        if (stream.match(/^(==|!=|>=|<=|~=|&&|\|\||!|>|<)/)) {
+            return 'operator';
         }
         if (stream.match(/^->/) || stream.match(/^\|/)) {
             return 'punctuation';
@@ -17,14 +21,11 @@ const kqlLanguage = StreamLanguage.define({
         if (stream.match(/^"([^"\\]|\\.)*"?/)) {
             return 'string';
         }
-        if (stream.match(/^(==|!=|>=|<=|~=|&&|\|\||!|>|<)/)) {
-            return 'operator';
-        }
         if (stream.match(/^\b(by|sort|top|take|as|in|exists|not)\b/i)) {
             return 'keyword';
         }
         if (stream.match(/^\b(count|sum|min|max|avg|p50|p95|p99|p999|rate)\b/i)) {
-            return 'function';
+            return 'variableName.function';
         }
         if (stream.match(/^\b(trace|debug|info|warn|error|fatal|log|span|metric|event|true|false|null)\b/i)) {
             return 'atom';
@@ -66,8 +67,10 @@ export function KqlEditor({
     const onChangeRef = useRef(onChange);
     const onSubmitRef = useRef(onSubmit);
 
-    onChangeRef.current = onChange;
-    onSubmitRef.current = onSubmit;
+    useEffect(() => {
+        onChangeRef.current = onChange;
+        onSubmitRef.current = onSubmit;
+    }, [onChange, onSubmit]);
 
     useEffect(() => {
         const parent = containerRef.current;
@@ -89,9 +92,12 @@ export function KqlEditor({
             doc: value,
             extensions: [
                 submitKeymap,
+                history(),
+                keymap.of([...defaultKeymap, ...historyKeymap]),
                 kqlLanguage,
                 syntaxHighlighting(kqlHighlight),
                 EditorView.lineWrapping,
+                EditorView.contentAttributes.of({ 'aria-label': 'KQL query editor' }),
                 EditorView.updateListener.of((update) => {
                     if (update.docChanged) {
                         onChangeRef.current(update.state.doc.toString());

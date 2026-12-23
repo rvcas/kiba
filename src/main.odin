@@ -26,40 +26,78 @@ main :: proc() {
 		i := 2
 		for i < len(os.args) {
 			arg := os.args[i]
-			if (arg == "--addr" || arg == "-addr") && i + 1 < len(os.args) {
+			switch arg {
+			case "--addr", "-addr":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
 				cfg.addr = os.args[i + 1]
 				i += 2
-			} else if (arg == "--dir" || arg == "-dir") && i + 1 < len(os.args) {
+			case "--dir", "-dir":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
 				cfg.data_dir = os.args[i + 1]
 				i += 2
-			} else if (arg == "--sync" || arg == "-sync") && i + 1 < len(os.args) {
+			case "--sync", "-sync":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
 				switch os.args[i + 1] {
 				case "none":  cfg.sync_mode = .None
 				case "flush": cfg.sync_mode = .Flush
 				case "batch": cfg.sync_mode = .Batch
+				case:
+					fmt.eprintfln("kiba-engine serve: invalid --sync value %q (expected none|flush|batch)", os.args[i + 1])
+					os.exit(1)
 				}
 				i += 2
-			} else if (arg == "--flush-interval" || arg == "-flush-interval") && i + 1 < len(os.args) {
+			case "--flush-interval", "-flush-interval":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
 				if os.args[i + 1] == "0" {
 					cfg.flush_interval_ns = 0
 				} else if ns, ok := kql.parse_duration_ns(os.args[i + 1]); ok && ns >= 0 {
 					cfg.flush_interval_ns = ns
+				} else {
+					fmt.eprintfln("kiba-engine serve: invalid --flush-interval value %q", os.args[i + 1])
+					os.exit(1)
 				}
 				i += 2
-			} else if (arg == "--compact-threshold" || arg == "-compact-threshold") && i + 1 < len(os.args) {
-				if v, ok := strconv.parse_u64(os.args[i + 1]); ok {
-					cfg.compact_l0_threshold = int(v)
+			case "--compact-threshold", "-compact-threshold":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
 				}
+				v, ok := strconv.parse_u64(os.args[i + 1])
+				if !ok || v > u64(max(i32)) {
+					fmt.eprintfln("kiba-engine serve: invalid --compact-threshold value %q", os.args[i + 1])
+					os.exit(1)
+				}
+				cfg.compact_l0_threshold = int(v)
 				i += 2
-			} else if (arg == "--retention" || arg == "-retention") && i + 1 < len(os.args) {
+			case "--retention", "-retention":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
 				if os.args[i + 1] == "0" || os.args[i + 1] == "" {
 					cfg.retention_ns = 0
 				} else if ns, ok := kql.parse_duration_ns(os.args[i + 1]); ok && ns >= 0 {
 					cfg.retention_ns = ns
+				} else {
+					fmt.eprintfln("kiba-engine serve: invalid --retention value %q", os.args[i + 1])
+					os.exit(1)
 				}
 				i += 2
-			} else {
-				i += 1
+			case:
+				fmt.eprintfln("kiba-engine serve: unknown flag %q", arg)
+				os.exit(1)
 			}
 		}
 
@@ -72,9 +110,12 @@ main :: proc() {
 	if len(os.args) >= 2 && (os.args[1] == "bench" || os.args[1] == "bench-shard" || os.args[1] == "bench-kql") {
 		rows := u32(1_000_000)
 		if len(os.args) >= 3 {
-			if parsed, ok := strconv.parse_u64(os.args[2]); ok && parsed > 0 {
-				rows = u32(parsed)
+			parsed, ok := strconv.parse_u64(os.args[2])
+			if !ok || parsed == 0 || parsed > u64(max(u32)) {
+				fmt.eprintfln("kiba-engine %s: invalid row count %q", os.args[1], os.args[2])
+				os.exit(1)
 			}
+			rows = u32(parsed)
 		}
 		switch os.args[1] {
 		case "bench-shard": bench.run_shard_benchmark(rows)

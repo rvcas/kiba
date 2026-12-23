@@ -77,9 +77,10 @@ wire_put_f64 :: proc(out: ^[dynamic]u8, v: f64) {
 
 @(private)
 wire_put_str16 :: proc(out: ^[dynamic]u8, s: string) {
-	wire_put_u16(out, u16(len(s)))
-	if len(s) > 0 {
-		append(out, ..transmute([]u8)s)
+	n := min(len(s), int(max(u16)))
+	wire_put_u16(out, u16(n))
+	if n > 0 {
+		append(out, ..transmute([]u8)s[:n])
 	}
 }
 
@@ -227,8 +228,9 @@ execute_plan_wire :: proc(
 	out: ^[dynamic]u8,
 	allocator := context.allocator,
 	vbucket_mask := u64(0),
+	has_vbucket_mask := false,
 ) -> bool {
-	res, ok := execute_plan_ex(s, plan_bytes, out, allocator, vbucket_mask)
+	res, ok := execute_plan_ex(s, plan_bytes, out, allocator, vbucket_mask, has_vbucket_mask)
 	if !ok {
 		return false
 	}
@@ -244,6 +246,7 @@ execute_dsl_wire :: proc(
 	out: ^[dynamic]u8,
 	allocator := context.allocator,
 	vbucket_mask := u64(0),
+	has_vbucket_mask := false,
 ) -> (err_msg: string, ok: bool) {
 	plan_bytes, cerr, cok := compile_dsl_to_plan(dsl, now_ns, allocator)
 	if !cok {
@@ -251,7 +254,7 @@ execute_dsl_wire :: proc(
 	}
 	defer delete(plan_bytes)
 
-	if !execute_plan_wire(s, plan_bytes[:], out, allocator, vbucket_mask) {
+	if !execute_plan_wire(s, plan_bytes[:], out, allocator, vbucket_mask, has_vbucket_mask) {
 		return "invalid KPLN query plan", false
 	}
 	return "", true

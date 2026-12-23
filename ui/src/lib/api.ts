@@ -16,7 +16,9 @@ export interface AggRow {
 
 export interface EventRow {
     timestamp_ns: number;
+    timestamp_ns_str?: string;
     shard_key: number;
+    shard_key_str?: string;
     kind: number;
     severity: number;
     trace_id?: string;
@@ -109,7 +111,20 @@ async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
     return parsed as T;
 }
 
-export async function runKQL(dsl: string, nowNS?: number): Promise<{ data: QueryResponse; elapsedMs: number }> {
+export function escapeKqlString(s: string): string {
+    return s
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\n/g, '\\n')
+        .replace(/\r/g, '\\r')
+        .replace(/\t/g, '\\t');
+}
+
+export async function runKQL(
+    dsl: string,
+    nowNS?: number,
+    signal?: AbortSignal,
+): Promise<{ data: QueryResponse; elapsedMs: number }> {
     const t0 = performance.now();
     const payload: { dsl: string; now_ns?: number } = { dsl };
     if (nowNS !== undefined) {
@@ -119,12 +134,13 @@ export async function runKQL(dsl: string, nowNS?: number): Promise<{ data: Query
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal,
     });
     return { data, elapsedMs: performance.now() - t0 };
 }
 
-export function fetchUIStatus(): Promise<UIStatusResponse> {
-    return requestJSON<UIStatusResponse>('/v1/ui/status');
+export function fetchUIStatus(signal?: AbortSignal): Promise<UIStatusResponse> {
+    return requestJSON<UIStatusResponse>('/v1/ui/status', { signal });
 }
 
 export function adminFlush(): Promise<{ status: string }> {
@@ -167,21 +183,39 @@ export function parseAttrs(raw: string): Record<string, string> {
             while (i < len) {
                 const ch = raw[i];
                 if (ch === '\\' && i + 1 < len) {
-                    buf += raw[i + 1];
+                    const next = raw[i + 1];
+                    switch (next) {
+                        case '"':
+                            buf += '"';
+                            break;
+                        case '\\':
+                            buf += '\\';
+                            break;
+                        case 'n':
+                            buf += '\n';
+                            break;
+                        case 'r':
+                            buf += '\r';
+                            break;
+                        case 't':
+                            buf += '\t';
+                            break;
+                        default:
+                            buf += next;
+                            break;
+                    }
                     i += 2;
                     continue;
                 }
                 if (ch === '"') {
-                    // Check if followed by space or end-of-string (Odin writes raw unescaped quotes inside strings occasionally)
-                    if (i + 1 >= len || raw[i + 1] === ' ') {
-                        i++;
-                        break;
-                    }
+                    i++;
+                    break;
                 }
                 buf += ch;
                 i++;
             }
             val = buf;
+            while (i < len && raw[i] !== ' ') i++;
         } else {
             const valStart = i;
             while (i < len && raw[i] !== ' ') i++;
@@ -293,7 +327,7 @@ export function shardColor(idx: number): string {
 
 export type TimeWindow = '@5m' | '@15m' | '@1h' | '@6h' | '@24h' | '@all';
 
-export function bucketForWindow(win: TimeWindow): string {
+export function bucketForWindow(win: string): string {
     switch (win) {
         case '@5m':
             return '10s';
@@ -307,22 +341,73 @@ export function bucketForWindow(win: TimeWindow): string {
             return '30m';
         case '@all':
             return '1m';
+        default:
+            return '1m';
     }
+}
+
+export function extractRawWindow(dsl: string): string | null {
+    const trimmed = dsl.trim();
+    const m = /^@(?:\[[^\]]*\]|[0-9a-zA-Z_]+)/.exec(trimmed);
+    return m ? m[0] : null;
 }
 
 export function replaceWindowPrefix(dsl: string, win: TimeWindow): string {
     const trimmed = dsl.trim();
-    if (/^@[0-9a-zA-Z]+/.test(trimmed)) {
-        return trimmed.replace(/^@[0-9a-zA-Z]+/, win);
+    if (/^@(?:\[[^\]]*\]|[0-9a-zA-Z_]+)/.test(trimmed)) {
+        return trimmed.replace(/^@(?:\[[^\]]*\]|[0-9a-zA-Z_]+)/, win);
     }
     return `${win} | ${trimmed}`;
 }
 
+export function splitKqlStages(dsl: string): string[] {
+    const stages: string[] = [];
+    let start = 0;
+    let inQuote = false;
+    let escaped = false;
+    let parenDepth = 0;
+
+    for (let i = 0; i < dsl.length; i++) {
+        const ch = dsl[i];
+        if (inQuote) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"') {
+                inQuote = false;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            inQuote = true;
+            continue;
+        }
+        if (ch === '(') {
+            parenDepth++;
+            continue;
+        }
+        if (ch === ')' && parenDepth > 0) {
+            parenDepth--;
+            continue;
+        }
+        if (ch === '|' && parenDepth === 0) {
+            if (dsl[i + 1] === '|') {
+                i++;
+                continue;
+            }
+            const part = dsl.slice(start, i).trim();
+            if (part) stages.push(part);
+            start = i + 1;
+        }
+    }
+    const tail = dsl.slice(start).trim();
+    if (tail) stages.push(tail);
+    return stages;
+}
+
 export function extractFilterClause(dsl: string): string | null {
-    const parts = dsl
-        .split('|')
-        .map((p) => p.trim())
-        .filter(Boolean);
+    const parts = splitKqlStages(dsl);
     if (parts.length < 2) return null;
     const second = parts[1];
     if (!second) return null;

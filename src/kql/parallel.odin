@@ -1,5 +1,6 @@
 package kql
 
+import "base:runtime"
 import "core:fmt"
 import "core:math/bits"
 import "core:mem"
@@ -47,14 +48,15 @@ agg_table_merge :: proc(dst: ^Agg_Table, src: ^Agg_Table) {
 
 @(private)
 Seg_Worker_Task :: struct {
-	p:            ^Plan_View,
-	segs:         []shard.Mapped_Segment,
-	vbucket_mask: u64,
-	allocator:    mem.Allocator,
-	stats:        shard.Shard_Scan_Stats,
-	matched_rows: u64,
-	agg_tbl:      Agg_Table,
-	rows_out:     [dynamic]Event_Result_Row,
+	p:                ^Plan_View,
+	segs:             []shard.Mapped_Segment,
+	vbucket_mask:     u64,
+	has_vbucket_mask: bool,
+	allocator:        mem.Allocator,
+	stats:            shard.Shard_Scan_Stats,
+	matched_rows:     u64,
+	agg_tbl:          Agg_Table,
+	rows_out:         [dynamic]Event_Result_Row,
 }
 
 @(private)
@@ -64,6 +66,7 @@ scan_segments_worker :: proc(t: ^thread.Thread) {
 		task.p,
 		task.segs,
 		task.vbucket_mask,
+		task.has_vbucket_mask,
 		&task.stats,
 		&task.matched_rows,
 		&task.agg_tbl,
@@ -79,6 +82,7 @@ execute_segments_parallel :: proc(
 	p: ^Plan_View,
 	segs: []shard.Mapped_Segment,
 	vbucket_mask: u64,
+	has_vbucket_mask: bool,
 	stats: ^shard.Shard_Scan_Stats,
 	matched_rows: ^u64,
 	agg_tbl: ^Agg_Table,
@@ -117,7 +121,7 @@ execute_segments_parallel :: proc(
 	// Fast single-threaded path for 0-1 active segments, 1 core, or Bloom-pruned trace point lookups
 	// where thread creation overhead exceeds the <100us sequential scan.
 	if active_count < 2 || cores == 1 || len(segs) < 2 || has_point_lookup {
-		scan_segments_into(p, segs, vbucket_mask, stats, matched_rows, agg_tbl, rows_out, allocator)
+		scan_segments_into(p, segs, vbucket_mask, has_vbucket_mask, stats, matched_rows, agg_tbl, rows_out, allocator)
 		return
 	}
 
@@ -136,12 +140,16 @@ execute_segments_parallel :: proc(
 		}
 	}
 
+	worker_alloc := runtime.heap_allocator()
 	tasks := make([]Seg_Worker_Task, n_bg, allocator)
 	threads := make([]^thread.Thread, n_bg, allocator)
 	defer {
 		for &tk in tasks {
 			if mode == .Aggregate {
 				agg_table_destroy(&tk.agg_tbl)
+			}
+			for r_item in tk.rows_out {
+				delete(r_item.attrs_text, tk.allocator)
 			}
 			delete(tk.rows_out)
 		}
@@ -154,31 +162,47 @@ execute_segments_parallel :: proc(
 		s0 := w * per_worker
 		s1 := min(len(segs), s0 + per_worker)
 		tasks[bi] = Seg_Worker_Task {
-			p            = p,
-			segs         = segs[s0:s1],
-			vbucket_mask = vbucket_mask,
-			allocator    = allocator,
+			p                = p,
+			segs             = segs[s0:s1],
+			vbucket_mask     = vbucket_mask,
+			has_vbucket_mask = has_vbucket_mask,
+			allocator        = worker_alloc,
 		}
 		if mode == .Aggregate {
-			tasks[bi].agg_tbl = agg_table_init(p.aggs, allocator)
+			tasks[bi].agg_tbl = agg_table_init(p.aggs, worker_alloc)
 		}
 		if mode == .Rows {
-			tasks[bi].rows_out = make([dynamic]Event_Result_Row, 0, 32, allocator)
+			tasks[bi].rows_out = make([dynamic]Event_Result_Row, 0, 32, worker_alloc)
 		}
-		thr := thread.create(scan_segments_worker)
-		thr.init_context = context
-		thr.data = &tasks[bi]
-		threads[bi] = thr
-		thread.start(thr)
+		if thr := thread.create(scan_segments_worker); thr != nil {
+			thr.data = &tasks[bi]
+			threads[bi] = thr
+			thread.start(thr)
+		} else {
+			// Thread creation failed; execute slice inline so no data is ever lost or nil-dereferenced.
+			scan_segments_into(
+				p,
+				tasks[bi].segs,
+				vbucket_mask,
+				has_vbucket_mask,
+				&tasks[bi].stats,
+				&tasks[bi].matched_rows,
+				&tasks[bi].agg_tbl,
+				&tasks[bi].rows_out,
+				worker_alloc,
+			)
+		}
 	}
 
 	// Execute worker 0's slice directly on the calling thread into the destination accumulators.
-	scan_segments_into(p, segs[0:inline_end], vbucket_mask, stats, matched_rows, agg_tbl, rows_out, allocator)
+	scan_segments_into(p, segs[0:inline_end], vbucket_mask, has_vbucket_mask, stats, matched_rows, agg_tbl, rows_out, allocator)
 
 	// Join background workers and merge partial stats / aggregates / rows.
 	for bi := 0; bi < n_bg; bi += 1 {
-		thread.join(threads[bi])
-		thread.destroy(threads[bi])
+		if threads[bi] != nil {
+			thread.join(threads[bi])
+			thread.destroy(threads[bi])
+		}
 
 		tk := &tasks[bi]
 		stats.segments_pruned += tk.stats.segments_pruned
@@ -191,7 +215,12 @@ execute_segments_parallel :: proc(
 		if mode == .Aggregate {
 			agg_table_merge(agg_tbl, &tk.agg_tbl)
 		} else if mode == .Rows && len(tk.rows_out) > 0 {
-			append(rows_out, ..tk.rows_out[:])
+			for r_item in tk.rows_out {
+				append(rows_out, Event_Result_Row{
+					env        = r_item.env,
+					attrs_text = clone_str(r_item.attrs_text, allocator),
+				})
+			}
 		}
 	}
 }
@@ -201,6 +230,7 @@ scan_segments_into :: proc(
 	p: ^Plan_View,
 	segs: []shard.Mapped_Segment,
 	vbucket_mask: u64,
+	has_vbucket_mask: bool,
 	stats: ^shard.Shard_Scan_Stats,
 	matched_rows: ^u64,
 	agg_tbl: ^Agg_Table,
@@ -213,37 +243,94 @@ scan_segments_into :: proc(
 	t_end := i64(p.header.time_end_ns)
 	root_expr := int(i16(p.header.root_expr))
 	row_limit := int(u32(p.header.limit))
+	filter_vb := has_vbucket_mask && vbucket_mask != max(u64)
 
 	bound := make([]Bound_Expr, len(p.exprs), allocator)
-	defer delete(bound, allocator)
+	defer {
+		bound_exprs_destroy(bound, allocator)
+		delete(bound, allocator)
+	}
 
 	grp_parts_buf := make([]string, len(p.groups), allocator)
 	defer delete(grp_parts_buf, allocator)
+	bucket_bufs := make([][32]u8, len(p.groups), allocator)
+	defer delete(bucket_bufs, allocator)
+	sev_bufs := make([][8]u8, len(p.groups), allocator)
+	defer delete(sev_bufs, allocator)
 	comp_key_b := strings.builder_make(0, 128, allocator)
 	defer strings.builder_destroy(&comp_key_b)
-	bucket_str_buf: [32]u8
-	sev_str_buf: [8]u8
 
+	max_depth := plan_expr_max_depth(p)
 	for &seg in segs {
+		scan_single_segment(
+			p,
+			&seg,
+			vbucket_mask,
+			filter_vb,
+			has_time,
+			t_start,
+			t_end,
+			root_expr,
+			row_limit,
+			max_depth,
+			mode,
+			bound,
+			grp_parts_buf,
+			bucket_bufs,
+			sev_bufs,
+			&comp_key_b,
+			stats,
+			matched_rows,
+			agg_tbl,
+			rows_out,
+			allocator,
+		)
+	}
+}
+
+@(private)
+scan_single_segment :: proc(
+	p: ^Plan_View,
+	seg: ^shard.Mapped_Segment,
+	vbucket_mask: u64,
+	filter_vb: bool,
+	has_time: bool,
+	t_start: i64,
+	t_end: i64,
+	root_expr: int,
+	row_limit: int,
+	max_depth: int,
+	mode: Result_Mode,
+	bound: []Bound_Expr,
+	grp_parts_buf: []string,
+	bucket_bufs: [][32]u8,
+	sev_bufs: [][8]u8,
+	comp_key_b: ^strings.Builder,
+	stats: ^shard.Shard_Scan_Stats,
+	matched_rows: ^u64,
+	agg_tbl: ^Agg_Table,
+	rows_out: ^[dynamic]Event_Result_Row,
+	allocator: mem.Allocator,
+) {
 		r := &seg.reader
 		hdr := r.header
 		stats.granules_total += hdr.granule_count
 
 		if hdr.row_count == 0 {
 			stats.segments_pruned += 1
-			continue
+			return
 		}
 		if has_time && (hdr.max_ts_ns < t_start || hdr.min_ts_ns > t_end) {
 			stats.segments_pruned += 1
 			stats.granules_pruned += hdr.granule_count
-			continue
+			return
 		}
 
-		bind_exprs_for_segment(p, r, bound)
+		bind_exprs_for_segment(p, r, bound, allocator)
 		if can_prune_segment(p, bound, root_expr) {
 			stats.segments_pruned += 1
 			stats.granules_pruned += hdr.granule_count
-			continue
+			return
 		}
 
 		grp_col_idx := make([]int, len(p.groups), allocator)
@@ -282,31 +369,30 @@ scan_segments_into :: proc(
 			}
 		}
 
-		// O(1) dictionary-ID-to-group-index pre-mapping for single promoted string group-by.
+		// Lazy O(1) dictionary-ID-to-group-index map: populates Agg_Table only for dict IDs
+		// that actually match at least one row (avoiding empty phantom groups).
 		fast_dict_col := -1
 		dict_to_gidx: []u32
 		fast_dict_pres: []u64
+		fast_dict_offs: []u32
+		fast_dict_bytes: []u8
+		DICT_UNSEEN :: max(u32)
 		if mode == .Aggregate && len(p.groups) == 1 && Group_Kind(p.groups[0].kind) == .Attr_Str {
 			ci := grp_col_idx[0]
 			if ci >= 0 && batch.Attr_Type(r.col_descs[ci].attr_type) == .String {
 				fast_dict_col = ci
 				fast_dict_pres, _ = storage.segment_col_presence(r, ci)
-				offs, bytes, _ := storage.segment_col_str_dict(r, ci)
-				dc := len(offs) - 1
+				fast_dict_offs, fast_dict_bytes, _ = storage.segment_col_str_dict(r, ci)
+				dc := len(fast_dict_offs) - 1
 				dict_to_gidx = make([]u32, dc, allocator)
-				part_one: [1]string
 				for d := 0; d < dc; d += 1 {
-					dval := storage.segment_col_str_dict_value(offs, bytes, u32(d))
-					part_one[0] = dval
-					_ = agg_table_get_or_create(agg_tbl, dval, part_one[:])
-					gidx, _ := storage.flat_str_map_get(&agg_tbl.key_map, dval)
-					dict_to_gidx[d] = gidx
+					dict_to_gidx[d] = DICT_UNSEEN
 				}
 			}
 		}
 		defer delete(dict_to_gidx, allocator)
 
-		gc := granule_cache_init(r, allocator)
+		gc := granule_cache_init(r, max_depth, allocator)
 		defer granule_cache_destroy(&gc, allocator)
 
 		seg_scanned_any := false
@@ -332,7 +418,7 @@ scan_segments_into :: proc(
 			sel_mask := sel_buf[:w_n]
 
 			if root_expr >= 0 {
-				eval_expr_mask(p, r, bound, &gc, root_expr, sel_mask, allocator)
+				eval_expr_mask(p, r, bound, &gc, root_expr, sel_mask, allocator, 0)
 			} else {
 				mask_set_all(sel_mask, rc)
 			}
@@ -353,7 +439,7 @@ scan_segments_into :: proc(
 				}
 			}
 
-			if vbucket_mask != 0 && vbucket_mask != max(u64) {
+			if filter_vb {
 				sk_slice := r.shard_keys[r0 : r0+rc]
 				for w := 0; w < w_n; w += 1 {
 					word := sel_mask[w]
@@ -379,7 +465,7 @@ scan_segments_into :: proc(
 			case .Aggregate:
 				for ag, ai in p.aggs {
 					if Agg_Op(ag.op) == .Rate && i32(ag.filter_root) >= 0 {
-						eval_expr_mask(p, r, bound, &gc, int(i32(ag.filter_root)), rate_masks[ai][:w_n], allocator)
+						eval_expr_mask(p, r, bound, &gc, int(i32(ag.filter_root)), rate_masks[ai][:w_n], allocator, 0)
 					}
 				}
 				for gspec, gi in p.groups {
@@ -397,7 +483,6 @@ scan_segments_into :: proc(
 
 				if fast_dict_col >= 0 && storage.bitset_all_set(fast_dict_pres, r0, rc) {
 					dict_ids := gc.col_str[fast_dict_col][:rc]
-					groups_slice := agg_tbl.groups[:]
 					agg_all_pres: [32]bool
 					for _, ai in p.aggs {
 						if ai < 32 && agg_col_idx[ai] >= 0 {
@@ -405,9 +490,31 @@ scan_segments_into :: proc(
 						}
 					}
 
+					resolve_dict_group :: #force_inline proc(
+						tbl: ^Agg_Table,
+						dmap: []u32,
+						offs: []u32,
+						dbytes: []u8,
+						did: u32,
+						ckb: ^strings.Builder,
+					) -> ^Group_State {
+						gidx := dmap[did]
+						if gidx == DICT_UNSEEN {
+							dval := storage.segment_col_str_dict_value(offs, dbytes, did)
+							part_one := [1]string{dval}
+							strings.builder_reset(ckb)
+							length_prefixed_key_write(ckb, dval)
+							key_str := strings.to_string(ckb^)
+							_ = agg_table_get_or_create(tbl, key_str, part_one[:])
+							gidx, _ = storage.flat_str_map_get(&tbl.key_map, key_str)
+							dmap[did] = gidx
+						}
+						return &tbl.groups[gidx]
+					}
+
 					if matched_in_gran == u64(rc) {
 						for li := 0; li < rc; li += 1 {
-							gstate := &groups_slice[dict_to_gidx[dict_ids[li]]]
+							gstate := resolve_dict_group(agg_tbl, dict_to_gidx, fast_dict_offs, fast_dict_bytes, dict_ids[li], comp_key_b)
 							gstate.row_count += 1
 							w_idx := li >> 6
 							w_bit := u64(1) << uint(li & 63)
@@ -424,9 +531,10 @@ scan_segments_into :: proc(
 								ci := agg_col_idx[ai]
 								if ci >= 0 {
 									if (ai < 32 && agg_all_pres[ai]) || storage.bitset_get(agg_pres[ai], r0 + li) {
-										if batch.Attr_Type(r.col_descs[ci].attr_type) == .Int64 {
+										at := batch.Attr_Type(r.col_descs[ci].attr_type)
+										if at == .Int64 {
 											agg_slot_add_num(&gstate.slots[ai], aop, f64(gc.col_i64[ci][li]))
-										} else {
+										} else if at == .Float64 {
 											agg_slot_add_num(&gstate.slots[ai], aop, agg_f64[ai][r0 + li])
 										}
 									}
@@ -441,7 +549,7 @@ scan_segments_into :: proc(
 							for word != 0 {
 								bit := int(bits.count_trailing_zeros(word))
 								li := w*64 + bit
-								gstate := &groups_slice[dict_to_gidx[dict_ids[li]]]
+								gstate := resolve_dict_group(agg_tbl, dict_to_gidx, fast_dict_offs, fast_dict_bytes, dict_ids[li], comp_key_b)
 								gstate.row_count += 1
 
 								for ag, ai in p.aggs {
@@ -456,9 +564,10 @@ scan_segments_into :: proc(
 									ci := agg_col_idx[ai]
 									if ci >= 0 {
 										if (ai < 32 && agg_all_pres[ai]) || storage.bitset_get(agg_pres[ai], r0 + li) {
-											if batch.Attr_Type(r.col_descs[ci].attr_type) == .Int64 {
+											at := batch.Attr_Type(r.col_descs[ci].attr_type)
+											if at == .Int64 {
 												agg_slot_add_num(&gstate.slots[ai], aop, f64(gc.col_i64[ci][li]))
-											} else {
+											} else if at == .Float64 {
 												agg_slot_add_num(&gstate.slots[ai], aop, agg_f64[ai][r0 + li])
 											}
 										}
@@ -478,18 +587,17 @@ scan_segments_into :: proc(
 							li := w*64 + bit
 							abs_row := r0 + li
 
-							strings.builder_reset(&comp_key_b)
+							strings.builder_reset(comp_key_b)
 							for gspec, gi in p.groups {
-								if gi > 0 { strings.write_byte(&comp_key_b, 0x1F) }
 								part := ""
 								switch Group_Kind(gspec.kind) {
 								case .Time_Bucket:
 									bns := i64(gspec.bucket_ns)
-									part = fmt.bprintf(bucket_str_buf[:], "%d", (gc.ts_buf[li] / bns) * bns)
+									part = fmt.bprintf(bucket_bufs[gi][:], "%d", (gc.ts_buf[li] / bns) * bns)
 								case .Env_Kind:
 									part = kind_name(batch.Event_Kind(r.kinds[abs_row]))
 								case .Env_Sev:
-									part = fmt.bprintf(sev_str_buf[:], "%d", r.severities[abs_row])
+									part = fmt.bprintf(sev_bufs[gi][:], "%d", r.severities[abs_row])
 								case .Attr_Str:
 									if ci := grp_col_idx[gi]; ci >= 0 && batch.Attr_Type(r.col_descs[ci].attr_type) == .String {
 										pres, _ := storage.segment_col_presence(r, ci)
@@ -510,10 +618,10 @@ scan_segments_into :: proc(
 									}
 								}
 								grp_parts_buf[gi] = part
-								strings.write_string(&comp_key_b, part)
+								length_prefixed_key_write(comp_key_b, part)
 							}
 
-							gstate := agg_table_get_or_create(agg_tbl, strings.to_string(comp_key_b), grp_parts_buf)
+							gstate := agg_table_get_or_create(agg_tbl, strings.to_string(comp_key_b^), grp_parts_buf)
 							gstate.row_count += 1
 
 							for ag, ai in p.aggs {
@@ -578,5 +686,4 @@ scan_segments_into :: proc(
 		} else {
 			stats.segments_pruned += 1
 		}
-	}
 }

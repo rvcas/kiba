@@ -1,5 +1,5 @@
 import { Play, Sparkles } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { KqlEditor } from '../components/KqlEditor';
 import { type BucketPoint, TimeSeriesChart } from '../components/TimeSeriesChart';
@@ -9,7 +9,9 @@ import {
     type QueryResponse,
     type TimeWindow,
     bucketForWindow,
+    escapeKqlString,
     extractFilterClause,
+    extractRawWindow,
     formatDateTime,
     formatDurationMs,
     formatNumber,
@@ -67,6 +69,7 @@ export function ExplorerView({
     timeWindow,
     themeKey,
     refreshNonce,
+    readonly,
     onOpenTrace,
     onSeedDemo,
     seeding,
@@ -76,6 +79,7 @@ export function ExplorerView({
     timeWindow: TimeWindow;
     themeKey: string;
     refreshNonce: number;
+    readonly: boolean;
     onOpenTrace: (traceId: string) => void;
     onSeedDemo: () => void;
     seeding: boolean;
@@ -86,22 +90,45 @@ export function ExplorerView({
     const [running, setRunning] = useState<boolean>(false);
     const [chartPoints, setChartPoints] = useState<BucketPoint[]>([]);
     const [selectedRow, setSelectedRow] = useState<EventRow | null>(null);
+    const abortRef = useRef<AbortController | null>(null);
+    const reqSeqRef = useRef<number>(0);
+
+    useEffect(() => {
+        return () => {
+            abortRef.current?.abort();
+        };
+    }, []);
 
     const execute = useCallback(
         async (queryText: string) => {
             const trimmed = queryText.trim();
             if (!trimmed) return;
+
+            abortRef.current?.abort();
+            const ctrl = new AbortController();
+            abortRef.current = ctrl;
+            const seq = ++reqSeqRef.current;
+
             setRunning(true);
             setError(null);
 
             const filterClause = extractFilterClause(trimmed);
-            const bucket = bucketForWindow(timeWindow);
+            const chartWindow = extractRawWindow(trimmed) ?? timeWindow;
+            const bucket = bucketForWindow(chartWindow);
             const chartDSL = filterClause
-                ? `${timeWindow} | ${filterClause} | by(${bucket}) -> count(), rate(sev >= error), p99(latency_ms)`
-                : `${timeWindow} | by(${bucket}) -> count(), rate(sev >= error), p99(latency_ms)`;
+                ? `${chartWindow} | ${filterClause} | by(${bucket}) -> count(), rate(sev >= error), p99(latency_ms)`
+                : `${chartWindow} | by(${bucket}) -> count(), rate(sev >= error), p99(latency_ms)`;
 
             try {
-                const [mainRes, chartRes] = await Promise.all([runKQL(trimmed), runKQL(chartDSL).catch(() => null)]);
+                const [mainRes, chartRes] = await Promise.all([
+                    runKQL(trimmed, undefined, ctrl.signal),
+                    runKQL(chartDSL, undefined, ctrl.signal).catch((e) => {
+                        if (e instanceof DOMException && e.name === 'AbortError') throw e;
+                        return null;
+                    }),
+                ]);
+
+                if (seq !== reqSeqRef.current) return;
 
                 setResult(mainRes.data);
                 setElapsedMs(mainRes.elapsedMs);
@@ -129,9 +156,13 @@ export function ExplorerView({
                     setChartPoints([]);
                 }
             } catch (err) {
+                if (err instanceof DOMException && err.name === 'AbortError') return;
+                if (seq !== reqSeqRef.current) return;
                 setError(err instanceof Error ? err.message : String(err));
             } finally {
-                setRunning(false);
+                if (seq === reqSeqRef.current) {
+                    setRunning(false);
+                }
             }
         },
         [timeWindow],
@@ -150,8 +181,19 @@ export function ExplorerView({
     };
 
     const handleDrillDown = (col: string, val: string) => {
-        const escaped = val.replace(/"/g, '\\"');
-        const next = `${timeWindow} | ${col} == "${escaped}" | sort(ts, desc) | take(100)`;
+        const lc = col.toLowerCase();
+        if (lc === 'bucket_ns' || lc === 'ts') return;
+        const win = extractRawWindow(dsl) ?? timeWindow;
+        let predicate: string;
+        if (lc === 'sev') {
+            const clean = val.trim();
+            predicate = /^\d+$|^(trace|debug|info|warn|error|fatal)$/i.test(clean)
+                ? `${col} == ${clean}`
+                : `${col} == "${escapeKqlString(val)}"`;
+        } else {
+            predicate = `${col} == "${escapeKqlString(val)}"`;
+        }
+        const next = `${win} | ${predicate} | sort(ts, desc) | take(100)`;
         onDslChange(next);
         void execute(next);
     };
@@ -272,7 +314,12 @@ export function ExplorerView({
                     </span>
                 </div>
 
-                {result?.agg_rows && result.agg_rows.length > 0 ? (
+                {error && !result ? (
+                    <div data-component="empty-state">
+                        <div data-slot="title">Query failed</div>
+                        <div data-slot="desc">{error}</div>
+                    </div>
+                ) : result?.agg_rows && result.agg_rows.length > 0 ? (
                     <div data-component="data-table">
                         <div data-slot="scroll">
                             <table>
@@ -282,7 +329,7 @@ export function ExplorerView({
                                             <th key={h}>{h}</th>
                                         ))}
                                         {(result.agg_headers ?? []).map((h, idx) => (
-                                            <th key={`${h}-${idx}`} style={{ textAlign: idx === 0 ? 'left' : 'right' }}>
+                                            <th key={`${h}-${idx}`} data-align={idx === 0 ? 'left' : 'right'}>
                                                 {h}
                                             </th>
                                         ))}
@@ -291,20 +338,26 @@ export function ExplorerView({
                                 <tbody>
                                     {result.agg_rows.map((row, rIdx) => {
                                         const firstVal = row.values[0] ?? row.row_count ?? 0;
-                                        const pct = Math.min(100, (firstVal / maxAggFirstVal) * 100);
+                                        const pct = Math.max(0, Math.min(100, (firstVal / maxAggFirstVal) * 100));
                                         return (
                                             <tr key={rIdx}>
                                                 {(row.group_keys ?? []).map((gval, gi) => {
                                                     const col = result.group_headers?.[gi] ?? 'service';
+                                                    const nonFilterable =
+                                                        col.toLowerCase() === 'bucket_ns' || col.toLowerCase() === 'ts';
                                                     return (
                                                         <td key={gi}>
-                                                            <button
-                                                                type="button"
-                                                                data-slot="filter-link"
-                                                                onClick={() => handleDrillDown(col, gval)}
-                                                            >
-                                                                {gval || '—'}
-                                                            </button>
+                                                            {nonFilterable ? (
+                                                                <span data-slot="ts">{gval || '—'}</span>
+                                                            ) : (
+                                                                <button
+                                                                    type="button"
+                                                                    data-slot="filter-link"
+                                                                    onClick={() => handleDrillDown(col, gval)}
+                                                                >
+                                                                    {gval || '—'}
+                                                                </button>
+                                                            )}
                                                         </td>
                                                     );
                                                 })}
@@ -351,7 +404,7 @@ export function ExplorerView({
                                         <th>Kind</th>
                                         <th>Service</th>
                                         <th>Summary</th>
-                                        <th style={{ textAlign: 'right' }}>Latency</th>
+                                        <th data-align="right">Latency</th>
                                         <th>Trace</th>
                                     </tr>
                                 </thead>
@@ -375,9 +428,16 @@ export function ExplorerView({
                                         const latNum = latRaw !== undefined ? Number(latRaw) : NaN;
                                         return (
                                             <tr
-                                                key={`${row.timestamp_ns}-${row.span_id ?? idx}-${idx}`}
+                                                key={`${row.timestamp_ns_str ?? row.timestamp_ns}-${row.span_id ?? idx}-${idx}`}
                                                 data-clickable=""
+                                                tabIndex={0}
                                                 onClick={() => setSelectedRow(row)}
+                                                onKeyDown={(e) => {
+                                                    if (e.key === 'Enter' || e.key === ' ') {
+                                                        e.preventDefault();
+                                                        setSelectedRow(row);
+                                                    }
+                                                }}
                                             >
                                                 <td data-slot="ts">{formatTimestamp(row.timestamp_ns)}</td>
                                                 <td>
@@ -440,10 +500,12 @@ export function ExplorerView({
                         </div>
                         <div data-slot="desc">
                             {!result || result.matched_rows === 0
-                                ? 'Your cluster has no matching telemetry in this window yet. Seed realistic multi-service OTLP traces, correlated logs, and metrics in one click.'
+                                ? readonly
+                                    ? 'No matching telemetry was found in this window. Widen @window or adjust your KQL filter.'
+                                    : 'Your cluster has no matching telemetry in this window yet. Seed realistic multi-service OTLP traces, correlated logs, and metrics in one click.'
                                 : 'Append `| sort(ts, desc) | take(100)` or `| by(service) -> count(), p99(latency_ms)` to inspect rows or breakdowns.'}
                         </div>
-                        {(!result || result.matched_rows === 0) && (
+                        {!readonly && (!result || result.matched_rows === 0) && (
                             <button
                                 type="button"
                                 data-component="btn"
@@ -486,14 +548,7 @@ export function ExplorerView({
                 {selectedRow && (
                     <>
                         <div>
-                            <div
-                                style={{
-                                    display: 'flex',
-                                    gap: '8px',
-                                    flexWrap: 'wrap',
-                                    marginBottom: '12px',
-                                }}
-                            >
+                            <div data-slot="badge-row">
                                 <span data-component="badge" data-tone={severityMeta(selectedRow.severity).tone}>
                                     {severityMeta(selectedRow.severity).label} ({selectedRow.severity})
                                 </span>
@@ -505,11 +560,11 @@ export function ExplorerView({
                                 <tbody>
                                     <tr>
                                         <th>timestamp_ns</th>
-                                        <td>{selectedRow.timestamp_ns}</td>
+                                        <td>{selectedRow.timestamp_ns_str ?? String(selectedRow.timestamp_ns)}</td>
                                     </tr>
                                     <tr>
                                         <th>shard_key</th>
-                                        <td>{selectedRow.shard_key}</td>
+                                        <td>{selectedRow.shard_key_str ?? String(selectedRow.shard_key)}</td>
                                     </tr>
                                     {selectedRow.trace_id && (
                                         <tr>
@@ -527,18 +582,7 @@ export function ExplorerView({
                             </table>
                         </div>
                         <div>
-                            <div
-                                style={{
-                                    fontFamily: 'var(--font-mono)',
-                                    fontSize: '11px',
-                                    textTransform: 'uppercase',
-                                    letterSpacing: '0.06em',
-                                    color: 'var(--color-ink-faint)',
-                                    marginBottom: '8px',
-                                }}
-                            >
-                                Schema-less Attributes ({parsedSelectedAttrs.length})
-                            </div>
+                            <div data-slot="section-label">Schema-less Attributes ({parsedSelectedAttrs.length})</div>
                             <table data-component="kv-table">
                                 <tbody>
                                     {parsedSelectedAttrs.map(([k, v]) => (

@@ -13,7 +13,7 @@ export function Menu({ label, items }: { label: ReactNode; items: readonly MenuI
         <BaseMenu.Root>
             <BaseMenu.Trigger data-component="menu-trigger">{label}</BaseMenu.Trigger>
             <BaseMenu.Portal>
-                <BaseMenu.Positioner sideOffset={6} align="end">
+                <BaseMenu.Positioner data-component="menu-positioner" sideOffset={6} align="end">
                     <BaseMenu.Popup data-component="menu-popup">
                         {items.map((item) => (
                             <BaseMenu.Item

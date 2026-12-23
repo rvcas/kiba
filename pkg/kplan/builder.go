@@ -5,6 +5,7 @@ package kplan
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"time"
 )
@@ -12,6 +13,10 @@ import (
 const (
 	Version           uint16 = 1
 	FlagHasTimeRange  uint16 = 1 << 0
+	MaxExprs                 = 32767
+	MaxExprDepth             = 64
+	MaxGroups                = 255
+	MaxAggs                  = 255
 	planHeaderSize           = 40
 	planExprSize             = 16
 	planGroupSize            = 24
@@ -288,20 +293,35 @@ type rawExpr struct {
 }
 
 type rawGroup struct {
-	kind             uint8
-	keyOff, keyLen   uint32
-	bucketNS         int64
+	kind           uint8
+	keyOff, keyLen uint32
+	bucketNS       int64
 }
 
 type rawAgg struct {
-	op                     uint8
-	colOff, colLen         uint32
-	aliasOff, aliasLen     uint32
-	filterRoot             int32
+	op                 uint8
+	colOff, colLen     uint32
+	aliasOff, aliasLen uint32
+	filterRoot         int32
 }
 
-// Encode serializes the builder directly into canonical KPLN v1 little-endian binary bytes.
-func (b *Builder) Encode() []byte {
+// Build validates and serializes the builder directly into canonical KPLN v1 little-endian binary bytes.
+func (b *Builder) Build() ([]byte, error) {
+	if len(b.groups) > MaxGroups {
+		return nil, fmt.Errorf("kplan: group count %d exceeds max %d", len(b.groups), MaxGroups)
+	}
+	if len(b.aggs) > MaxAggs {
+		return nil, fmt.Errorf("kplan: agg count %d exceeds max %d", len(b.aggs), MaxAggs)
+	}
+	if b.hasTime && b.startNS > b.endNS {
+		return nil, fmt.Errorf("kplan: invalid time range %d..%d", b.startNS, b.endNS)
+	}
+	for _, g := range b.groups {
+		if g.kind == GroupTimeBucket && g.bucketNS <= 0 {
+			return nil, fmt.Errorf("kplan: time bucket duration must be positive (got %d)", g.bucketNS)
+		}
+	}
+
 	var exprs []rawExpr
 	var pool []byte
 
@@ -329,32 +349,60 @@ func (b *Builder) Encode() []byte {
 		return putLitI64(int64(math.Float64bits(v)))
 	}
 
-	var emitExpr func(e *Expr) int32
-	emitExpr = func(e *Expr) int32 {
+	var emitExpr func(e *Expr, depth int) (int32, error)
+	emitExpr = func(e *Expr, depth int) (int32, error) {
 		if e == nil {
-			return -1
+			return -1, fmt.Errorf("kplan: nil expression node")
+		}
+		if depth >= MaxExprDepth {
+			return -1, fmt.Errorf("kplan: expression nesting depth exceeds max %d", MaxExprDepth)
+		}
+		if len(exprs) >= MaxExprs {
+			return -1, fmt.Errorf("kplan: expression count exceeds max %d", MaxExprs)
 		}
 		switch e.op {
 		case OpAnd, OpOr:
-			l := emitExpr(e.left)
-			r := emitExpr(e.right)
+			if e.left == nil || e.right == nil {
+				return -1, fmt.Errorf("kplan: binary operator requires non-nil children")
+			}
+			l, err := emitExpr(e.left, depth+1)
+			if err != nil {
+				return -1, err
+			}
+			r, err := emitExpr(e.right, depth+1)
+			if err != nil {
+				return -1, err
+			}
+			if len(exprs) >= MaxExprs {
+				return -1, fmt.Errorf("kplan: expression count exceeds max %d", MaxExprs)
+			}
 			idx := int32(len(exprs))
 			exprs = append(exprs, rawExpr{op: uint8(e.op), a: uint32(l), b: uint32(r)})
-			return idx
+			return idx, nil
 		case OpNot:
-			inner := emitExpr(e.left)
+			if e.left == nil {
+				return -1, fmt.Errorf("kplan: not operator requires non-nil child")
+			}
+			inner, err := emitExpr(e.left, depth+1)
+			if err != nil {
+				return -1, err
+			}
+			if len(exprs) >= MaxExprs {
+				return -1, fmt.Errorf("kplan: expression count exceeds max %d", MaxExprs)
+			}
 			idx := int32(len(exprs))
 			exprs = append(exprs, rawExpr{op: uint8(e.op), a: uint32(inner)})
-			return idx
+			return idx, nil
 		case OpExists:
 			koff, klen := putRawStr(e.field)
 			idx := int32(len(exprs))
 			exprs = append(exprs, rawExpr{op: uint8(e.op), fk: uint8(e.fk), a: koff, b: klen})
-			return idx
+			return idx, nil
 		default:
 			koff, klen := putRawStr(e.field)
 			var litOff uint32
 			switch e.vt {
+			case ValNull:
 			case ValInt64:
 				litOff = putLitI64(e.intVal)
 			case ValFloat64:
@@ -374,6 +422,8 @@ func (b *Builder) Encode() []byte {
 			case ValSpan8:
 				litOff = uint32(len(pool))
 				pool = append(pool, e.spanVal[:]...)
+			default:
+				return -1, fmt.Errorf("kplan: unsupported value type %d", e.vt)
 			}
 			idx := int32(len(exprs))
 			exprs = append(exprs, rawExpr{
@@ -384,11 +434,18 @@ func (b *Builder) Encode() []byte {
 				b:  klen,
 				c:  litOff,
 			})
-			return idx
+			return idx, nil
 		}
 	}
 
-	rootIdx := emitExpr(b.root)
+	rootIdx := int32(-1)
+	if b.root != nil {
+		var err error
+		rootIdx, err = emitExpr(b.root, 0)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	groups := make([]rawGroup, len(b.groups))
 	for i, g := range b.groups {
@@ -398,8 +455,10 @@ func (b *Builder) Encode() []byte {
 
 	aggs := make([]rawAgg, len(b.aggs))
 	sortColIdx := int16(-1)
-	if b.hasSortCol && b.sortCol == "ts" {
+	foundSort := false
+	if b.hasSortCol && (b.sortCol == "ts" || b.sortCol == "timestamp") {
 		sortColIdx = -2
+		foundSort = true
 	}
 	for i, ag := range b.aggs {
 		var coff, clen uint32
@@ -408,8 +467,15 @@ func (b *Builder) Encode() []byte {
 		}
 		aoff, alen := putRawStr(ag.alias)
 		froot := int32(-1)
-		if ag.op == AggRate && ag.pred != nil {
-			froot = emitExpr(ag.pred)
+		if ag.op == AggRate {
+			if ag.pred == nil {
+				return nil, fmt.Errorf("kplan: rate(%q) requires a predicate expression", ag.alias)
+			}
+			var err error
+			froot, err = emitExpr(ag.pred, 0)
+			if err != nil {
+				return nil, err
+			}
 		}
 		aggs[i] = rawAgg{
 			op:         uint8(ag.op),
@@ -419,9 +485,13 @@ func (b *Builder) Encode() []byte {
 			aliasLen:   alen,
 			filterRoot: froot,
 		}
-		if b.hasSortCol && ag.alias == b.sortCol {
+		if b.hasSortCol && ag.alias == b.sortCol && !foundSort {
 			sortColIdx = int16(i)
+			foundSort = true
 		}
+	}
+	if b.hasSortCol && !foundSort {
+		return nil, fmt.Errorf("kplan: sort/top column %q does not match any aggregation alias or 'ts'", b.sortCol)
 	}
 	if b.limit > 0 && b.sortDesc && !b.hasSortCol && len(aggs) > 0 {
 		sortColIdx = 0
@@ -479,5 +549,15 @@ func (b *Builder) Encode() []byte {
 	}
 	copy(out[pos:], pool)
 
+	return out, nil
+}
+
+// Encode serializes the builder directly into canonical KPLN v1 little-endian binary bytes.
+// Prefer Build() when untrusted or dynamic inputs need error handling instead of panic.
+func (b *Builder) Encode() []byte {
+	out, err := b.Build()
+	if err != nil {
+		panic(err)
+	}
 	return out
 }

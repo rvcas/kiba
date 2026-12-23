@@ -1,5 +1,6 @@
 package shard
 
+import "core:strings"
 import "../batch"
 import "../query"
 import "../storage"
@@ -23,6 +24,15 @@ shard_scan :: proc(s: ^Shard, f: query.Segment_Filter) -> Shard_Scan_Stats {
 		segments_total = u32(len(s.segments)),
 	}
 
+	max_gran := int(storage.DEFAULT_GRANULE_ROWS)
+	for seg in s.segments {
+		if int(seg.reader.header.granule_rows) > max_gran {
+			max_gran = int(seg.reader.header.granule_rows)
+		}
+	}
+	scratch := storage.scan_scratch_init(max_gran, s.allocator)
+	defer storage.scan_scratch_destroy(&scratch, s.allocator)
+
 	for &seg in s.segments {
 		hdr := seg.reader.header
 		out.granules_total += hdr.granule_count
@@ -34,7 +44,7 @@ shard_scan :: proc(s: ^Shard, f: query.Segment_Filter) -> Shard_Scan_Stats {
 			continue
 		}
 
-		qst := query.scan_segment(&seg.reader, f, &s.scratch)
+		qst := query.scan_segment(&seg.reader, f, &scratch)
 		if qst.granules_scanned == 0 {
 			out.segments_pruned += 1
 		} else {
@@ -72,15 +82,27 @@ shard_group_by_str_dict :: proc(
 	sums := make([dynamic]i64, 0, 32, allocator)
 	maxs := make([dynamic]i64, 0, 32, allocator)
 	defer {
+		for nm in names {
+			delete(nm, allocator)
+		}
 		delete(names)
 		delete(counts)
 		delete(sums)
 		delete(maxs)
 	}
 
+	max_gran := int(storage.DEFAULT_GRANULE_ROWS)
+	for seg in s.segments {
+		if int(seg.reader.header.granule_rows) > max_gran {
+			max_gran = int(seg.reader.header.granule_rows)
+		}
+	}
+	scratch := storage.scan_scratch_init(max_gran, allocator)
+	defer storage.scan_scratch_destroy(&scratch, allocator)
+
 	// 1. Aggregate across all mmap'd .kseg segments.
 	for &seg in s.segments {
-		seg_agg, aok := query.aggregate_group_by_str_dict(&seg.reader, group_col, metric_col, &s.scratch, allocator)
+		seg_agg, aok := query.aggregate_group_by_str_dict(&seg.reader, group_col, metric_col, &scratch, allocator)
 		if !aok {
 			continue
 		}
@@ -92,7 +114,12 @@ shard_group_by_str_dict :: proc(
 			}
 			idx, existed := storage.flat_str_map_get_or_insert(&name_map, gname, u32(len(names)))
 			if !existed {
-				append(&names, gname)
+				cloned := strings.clone(gname, allocator)
+				append(&names, cloned)
+				// Ensure flat_str_map holds owned string copy, not view into seg_agg/mmap.
+				if slot, found := flat_str_map_find_ptr(&name_map, gname); found {
+					slot.key = cloned
+				}
 				append(&counts, seg_agg.counts[gi])
 				append(&sums, seg_agg.sums[gi])
 				append(&maxs, seg_agg.maxs[gi])
@@ -132,7 +159,11 @@ shard_group_by_str_dict :: proc(
 		if has_g && has_m {
 			idx, existed := storage.flat_str_map_get_or_insert(&name_map, g_val, u32(len(names)))
 			if !existed {
-				append(&names, g_val)
+				cloned := strings.clone(g_val, allocator)
+				append(&names, cloned)
+				if slot, found := flat_str_map_find_ptr(&name_map, g_val); found {
+					slot.key = cloned
+				}
 				append(&counts, 1)
 				append(&sums, m_val)
 				append(&maxs, m_val)
@@ -150,15 +181,34 @@ shard_group_by_str_dict :: proc(
 		return {}, false
 	}
 
-	// Copy finalized slices into Dict_Group_Agg (note: group_names slices point into mmap'd dicts or memtable).
+	// Copy finalized slices into Dict_Group_Agg with owned group_names copies.
 	out_n := len(names)
 	merged.group_names = make([]string, out_n, allocator)
 	merged.counts = make([]u64, out_n, allocator)
 	merged.sums = make([]i64, out_n, allocator)
 	merged.maxs = make([]i64, out_n, allocator)
-	copy(merged.group_names, names[:])
+	merged.owns_names = true
+	for i := 0; i < out_n; i += 1 {
+		merged.group_names[i] = strings.clone(names[i], allocator)
+	}
 	copy(merged.counts, counts[:])
 	copy(merged.sums, sums[:])
 	copy(merged.maxs, maxs[:])
 	return merged, true
+}
+
+@(private)
+flat_str_map_find_ptr :: proc(m: ^storage.Flat_Str_Map, key: string) -> (^storage.Flat_Str_Entry, bool) {
+	h := storage.fast_hash_string(key)
+	idx := h & m.mask
+	for {
+		e := &m.entries[idx]
+		if e.hash == 0 {
+			return nil, false
+		}
+		if e.hash == h && len(e.key) == len(key) && e.key == key {
+			return e, true
+		}
+		idx = (idx + 1) & m.mask
+	}
 }

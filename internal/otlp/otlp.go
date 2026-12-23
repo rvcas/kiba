@@ -196,9 +196,7 @@ func DecodeLogs(body []byte) ([]wire.IngestEvent, error) {
 					}
 				}
 				if service != "" {
-					if _, exists := attrs["service"]; !exists {
-						attrs["service"] = service
-					}
+					attrs["service"] = service
 				}
 
 				ts := int64(rec.TimeUnixNano)
@@ -251,9 +249,7 @@ func DecodeTraces(body []byte) ([]wire.IngestEvent, error) {
 					}
 				}
 				if service != "" {
-					if _, exists := attrs["service"]; !exists {
-						attrs["service"] = service
-					}
+					attrs["service"] = service
 				}
 				if sp.Name != "" {
 					attrs["span.name"] = sp.Name
@@ -374,6 +370,7 @@ func DecodeMetrics(body []byte) ([]wire.IngestEvent, error) {
 					attrs[kv.Key] = v
 				}
 			}
+			applyMetricCanonicalAttrs(attrs, service, name, unit, mtype)
 			if dp.AsInt != nil {
 				attrs["value"] = int64(*dp.AsInt)
 			} else if dp.AsDouble != nil {
@@ -404,6 +401,7 @@ func DecodeMetrics(body []byte) ([]wire.IngestEvent, error) {
 					attrs[kv.Key] = v
 				}
 			}
+			applyMetricCanonicalAttrs(attrs, service, name, unit, mtype)
 			attrs["count"] = int64(dp.Count)
 			if dp.Sum != nil {
 				attrs["sum"] = *dp.Sum
@@ -412,6 +410,8 @@ func DecodeMetrics(body []byte) ([]wire.IngestEvent, error) {
 				} else {
 					attrs["value"] = *dp.Sum
 				}
+			} else {
+				attrs["sum"] = 0.0
 			}
 			if dp.Min != nil {
 				attrs["min"] = *dp.Min

@@ -116,3 +116,4 @@ bench-kql rows="1000000": build-engine-release
 # Remove build artifacts
 clean:
     rm -rf {{bin_dir}}
+    find internal/ui/dist -mindepth 1 ! -name '.gitkeep' -delete 2>/dev/null || true

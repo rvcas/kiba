@@ -196,4 +196,60 @@
             word-break: break-word;
         }
     }
+
+    [data-slot='empty-option'] {
+        color: var(--color-ink-muted);
+        cursor: default;
+    }
+
+    [data-slot='badge-row'] {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 12px;
+    }
+
+    [data-slot='section-label'] {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--color-ink-faint);
+        margin-bottom: 8px;
+    }
+
+    [data-slot='log-list'] {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    [data-slot='log-item'] {
+        padding: 10px 12px;
+        border: 1px solid var(--color-rule);
+        border-radius: var(--radius-md);
+        background: var(--color-canvas);
+        font-family: var(--font-mono);
+        font-size: 12px;
+    }
+
+    [data-slot='log-item-head'] {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 4px;
+    }
+
+    [data-slot='log-item-ts'] {
+        color: var(--color-ink-muted);
+        font-size: 11px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        [data-component='backdrop'],
+        [data-component='sheet'],
+        [data-component='palette'] {
+            transition: none;
+        }
+    }
 }

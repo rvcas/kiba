@@ -24,6 +24,10 @@ bitset_set :: #force_inline proc(words: []u64, idx: int) {
 	words[idx >> 6] |= u64(1) << u64(idx & 63)
 }
 
+bitset_clear :: #force_inline proc(words: []u64, idx: int) {
+	words[idx >> 6] &~= u64(1) << u64(idx & 63)
+}
+
 bitset_get :: #force_inline proc(words: []u64, idx: int) -> bool {
 	return (words[idx >> 6] & (u64(1) << u64(idx & 63))) != 0
 }
@@ -278,6 +282,10 @@ bitpack_u32_decode :: proc(src: []u8, bit_width: u8, dst: []u32) {
 		return
 	}
 	if bit_width == 0 {
+		mem.zero_slice(dst)
+		return
+	}
+	if bit_width > 32 || len(src) < bitpack_byte_len(n, bit_width) {
 		mem.zero_slice(dst)
 		return
 	}

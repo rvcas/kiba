@@ -1,5 +1,7 @@
 package storage
 
+import "base:intrinsics"
+import "core:math/bits"
 import "core:mem"
 
 // Flat_Str_Entry is a single slot in Flat_Str_Map.
@@ -30,10 +32,10 @@ fast_hash_bytes :: #force_inline proc(data: []u8) -> u64 {
 	if n <= 8 {
 		v: u64 = 0
 		if n == 8 {
-			v = u64((^u64le)(ptr)^)
+			v = u64(intrinsics.unaligned_load((^u64le)(ptr)))
 		} else if n >= 4 {
-			lo := u64((^u32le)(ptr)^)
-			hi := u64((^u32le)(mem.ptr_offset(ptr, n - 4))^)
+			lo := u64(intrinsics.unaligned_load((^u32le)(ptr)))
+			hi := u64(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(ptr, n - 4))))
 			v = lo | (hi << 32)
 		} else if n > 0 {
 			b0 := u64(data[0])
@@ -50,12 +52,11 @@ fast_hash_bytes :: #force_inline proc(data: []u8) -> u64 {
 		h: u64 = 0x517cc1b727220a95 ~ (u64(n) * 0x9e3779b97f4a7c15)
 		i := 0
 		for i + 8 <= n {
-			w := u64((^u64le)(mem.ptr_offset(ptr, i))^)
-			h = (h ~ w) * 0xbf58476d1ce4e5b9
-			h ~= h >> 29
+			w := u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(ptr, i))))
+			h = bits.rotate_left64((h ~ w) * 0xbf58476d1ce4e5b9, 31)
 			i += 8
 		}
-		tail := u64((^u64le)(mem.ptr_offset(ptr, n - 8))^)
+		tail := u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(ptr, n - 8))))
 		h = hash64_mix(h ~ tail)
 		return h | 1
 	}
@@ -69,27 +70,27 @@ fast_hash_bytes :: #force_inline proc(data: []u8) -> u64 {
 	i := 0
 	limit := n - 32
 	for i <= limit {
-		w0 := u64((^u64le)(mem.ptr_offset(ptr, i))^)
-		w1 := u64((^u64le)(mem.ptr_offset(ptr, i + 8))^)
-		w2 := u64((^u64le)(mem.ptr_offset(ptr, i + 16))^)
-		w3 := u64((^u64le)(mem.ptr_offset(ptr, i + 24))^)
+		w0 := u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(ptr, i))))
+		w1 := u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(ptr, i + 8))))
+		w2 := u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(ptr, i + 16))))
+		w3 := u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(ptr, i + 24))))
 
-		s0 = (s0 ~ w0) * 0xbf58476d1ce4e5b9
-		s1 = (s1 ~ w1) * 0x94d049bb133111eb
-		s2 = (s2 ~ w2) * 0x9e3779b97f4a7c15
-		s3 = (s3 ~ w3) * 0x517cc1b727220a95
+		s0 = bits.rotate_left64((s0 ~ w0) * 0xbf58476d1ce4e5b9, 31)
+		s1 = bits.rotate_left64((s1 ~ w1) * 0x94d049bb133111eb, 31)
+		s2 = bits.rotate_left64((s2 ~ w2) * 0x9e3779b97f4a7c15, 31)
+		s3 = bits.rotate_left64((s3 ~ w3) * 0x517cc1b727220a95, 31)
 		i += 32
 	}
 
 	h := hash64_mix(s0) ~ hash64_mix(s1 + 1) ~ hash64_mix(s2 + 2) ~ hash64_mix(s3 + 3)
 	for i + 8 <= n {
-		w := u64((^u64le)(mem.ptr_offset(ptr, i))^)
-		h = (h ~ w) * 0xbf58476d1ce4e5b9
+		w := u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(ptr, i))))
+		h = bits.rotate_left64((h ~ w) * 0xbf58476d1ce4e5b9, 31)
 		i += 8
 	}
 	if i < n {
-		tail := u64((^u64le)(mem.ptr_offset(ptr, n - 8))^)
-		h = (h ~ tail) * 0x94d049bb133111eb
+		tail := u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(ptr, n - 8))))
+		h = bits.rotate_left64((h ~ tail) * 0x94d049bb133111eb, 31)
 	}
 	return hash64_mix(h) | 1
 }

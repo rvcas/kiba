@@ -120,5 +120,40 @@ write_file_atomic :: proc(path: string, data: []u8, fsync := true, allocator := 
 		return false
 	}
 
+	if fsync {
+		// Fsync parent directory so the renamed directory entry survives power loss.
+		last_slash := -1
+		for i := len(path) - 1; i >= 0; i -= 1 {
+			if path[i] == '/' {
+				last_slash = i
+				break
+			}
+		}
+		dir_path := "."
+		if last_slash > 0 {
+			dir_path = path[:last_slash]
+		} else if last_slash == 0 {
+			dir_path = "/"
+		}
+		if !fsync_dir(dir_path) {
+			return false
+		}
+	}
+
 	return true
+}
+
+// fsync_dir flushes directory metadata entries to durable storage.
+fsync_dir :: proc(dir_path: string) -> bool {
+	cpath := make([]u8, len(dir_path) + 1)
+	defer delete(cpath)
+	copy(cpath, dir_path)
+	cpath[len(dir_path)] = 0
+	fd := posix.open(cstring(raw_data(cpath)), {.DIRECTORY})
+	if fd < 0 {
+		return false
+	}
+	res := posix.fsync(fd)
+	_ = posix.close(fd)
+	return res == .OK
 }

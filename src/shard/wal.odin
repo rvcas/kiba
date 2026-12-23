@@ -76,18 +76,31 @@ wal_open :: proc(path: string, sync_mode := Sync_Mode.Flush, allocator := contex
 		return {}, false
 	}
 
-	if sz == 0 {
+	if sz < size_of(Wal_File_Header) {
+		if sz > 0 {
+			if terr := os.truncate(f, 0); terr != nil {
+				_ = os.close(f)
+				return {}, false
+			}
+			if _, serr := os.seek(f, 0, .Start); serr != nil {
+				_ = os.close(f)
+				return {}, false
+			}
+		}
 		hdr := Wal_File_Header {
 			magic   = WAL_MAGIC,
 			version = u16le(WAL_VERSION),
 		}
 		hdr_bytes := mem.ptr_to_bytes(&hdr)
-		if _, werr := os.write(f, hdr_bytes); werr != nil {
+		if !wal_write_all(f, hdr_bytes) {
 			_ = os.close(f)
 			return {}, false
 		}
 		if sync_mode != .None {
-			_ = os.sync(f)
+			if sync_err := os.sync(f); sync_err != nil {
+				_ = os.close(f)
+				return {}, false
+			}
 		}
 	}
 
@@ -126,7 +139,9 @@ wal_reset :: proc(w: ^Wal) -> bool {
 		return false
 	}
 	if w.sync_mode != .None {
-		_ = os.sync(w.file)
+		if err := os.sync(w.file); err != nil {
+			return false
+		}
 	}
 	return true
 }
@@ -144,9 +159,34 @@ wal_write_all :: proc(f: ^os.File, data: []u8) -> bool {
 	return true
 }
 
+@(private)
+wal_write_frame_rollback :: proc(w: ^Wal, data: []u8) -> bool {
+	start_off, serr := os.seek(w.file, 0, .Current)
+	if serr != nil {
+		return false
+	}
+	if !wal_write_all(w.file, data) {
+		_ = os.truncate(w.file, start_off)
+		_, _ = os.seek(w.file, start_off, .Start)
+		return false
+	}
+	if w.sync_mode == .Batch {
+		if err := os.sync(w.file); err != nil {
+			_ = os.truncate(w.file, start_off)
+			_, _ = os.seek(w.file, start_off, .Start)
+			return false
+		}
+	}
+	return true
+}
+
 // wal_append_row writes a single checksummed WAL frame for one event.
 wal_append_row :: proc(w: ^Wal, env: batch.Event_Envelope, payload: []u8) -> bool {
-	body_len := size_of(Wal_Row_Header) + len(payload)
+	body_len_u64 := u64(size_of(Wal_Row_Header)) + u64(len(payload))
+	if body_len_u64 > u64(max(u32)) {
+		return false
+	}
+	body_len := int(body_len_u64)
 	total_len := size_of(Wal_Frame_Header) + body_len
 
 	clear(&w.frame_buf)
@@ -175,15 +215,7 @@ wal_append_row :: proc(w: ^Wal, env: batch.Event_Envelope, payload: []u8) -> boo
 	}
 	mem.copy(&w.frame_buf[0], &frame_hdr, size_of(Wal_Frame_Header))
 
-	if !wal_write_all(w.file, w.frame_buf[:total_len]) {
-		return false
-	}
-	if w.sync_mode == .Batch {
-		if err := os.sync(w.file); err != nil {
-			return false
-		}
-	}
-	return true
+	return wal_write_frame_rollback(w, w.frame_buf[:total_len])
 }
 
 // wal_append_batch writes an entire Event_Batch as a single checksummed WAL frame (high-throughput path).
@@ -193,7 +225,11 @@ wal_append_batch :: proc(w: ^Wal, src: ^batch.Event_Batch) -> bool {
 		return true
 	}
 
-	body_len := n * size_of(Wal_Row_Header) + len(src.payload_arena)
+	body_len_u64 := u64(n) * u64(size_of(Wal_Row_Header)) + u64(len(src.payload_arena))
+	if body_len_u64 > u64(max(u32)) {
+		return false
+	}
+	body_len := int(body_len_u64)
 	total_len := size_of(Wal_Frame_Header) + body_len
 
 	clear(&w.frame_buf)
@@ -227,15 +263,7 @@ wal_append_batch :: proc(w: ^Wal, src: ^batch.Event_Batch) -> bool {
 	}
 	mem.copy(&w.frame_buf[0], &frame_hdr, size_of(Wal_Frame_Header))
 
-	if !wal_write_all(w.file, w.frame_buf[:pos]) {
-		return false
-	}
-	if w.sync_mode == .Batch {
-		if err := os.sync(w.file); err != nil {
-			return false
-		}
-	}
-	return true
+	return wal_write_frame_rollback(w, w.frame_buf[:pos])
 }
 
 // wal_replay reads all intact checksummed frames from disk, invoking on_row for each recovered event.
@@ -292,21 +320,33 @@ wal_replay :: proc(
 			break
 		}
 
-		// Parse all rows inside the verified frame.
-		pos := 0
+		// Pre-validate all rows inside the verified frame before mutating caller state.
+		vpos := 0
 		frame_ok := true
 		for r := 0; r < row_count; r += 1 {
-			if pos + size_of(Wal_Row_Header) > len(body) {
+			if vpos + size_of(Wal_Row_Header) > len(body) {
 				frame_ok = false
 				break
 			}
+			rh := intrinsics.unaligned_load((^Wal_Row_Header)(mem.ptr_offset(raw_data(body), vpos)))
+			vpos += size_of(Wal_Row_Header)
+			plen := int(u32(rh.payload_len))
+			if plen < 0 || plen > len(body)-vpos {
+				frame_ok = false
+				break
+			}
+			vpos += plen
+		}
+		if !frame_ok {
+			stats.truncated_tail = true
+			break
+		}
+
+		pos := 0
+		for r := 0; r < row_count; r += 1 {
 			rh := intrinsics.unaligned_load((^Wal_Row_Header)(mem.ptr_offset(raw_data(body), pos)))
 			pos += size_of(Wal_Row_Header)
 			plen := int(u32(rh.payload_len))
-			if pos + plen > len(body) {
-				frame_ok = false
-				break
-			}
 			payload := body[pos : pos+plen]
 			pos += plen
 
@@ -324,20 +364,24 @@ wal_replay :: proc(
 			stats.rows_replayed += 1
 		}
 
-		if !frame_ok {
-			stats.truncated_tail = true
-			break
-		}
-
 		stats.frames_replayed += 1
 		offset = body_end
 		valid_end = offset
 	}
 
 	if stats.truncated_tail {
-		_ = os.truncate(w.file, i64(valid_end))
+		if terr := os.truncate(w.file, i64(valid_end)); terr != nil {
+			return stats, false
+		}
+		if w.sync_mode != .None {
+			if sync_err := os.sync(w.file); sync_err != nil {
+				return stats, false
+			}
+		}
 	}
-	_, _ = os.seek(w.file, i64(valid_end), .Start)
+	if _, serr := os.seek(w.file, i64(valid_end), .Start); serr != nil {
+		return stats, false
+	}
 
 	return stats, true
 }

@@ -181,25 +181,10 @@ export function ClusterView({
                 <div data-component="ring-panel">
                     <div data-slot="head">
                         <span data-slot="title">64-Virtual-Bucket Placement Ring (RF={status.replication_factor})</span>
-                        <div
-                            style={{
-                                display: 'flex',
-                                gap: '12px',
-                                flexWrap: 'wrap',
-                                fontSize: '11px',
-                                fontFamily: 'var(--font-mono)',
-                            }}
-                        >
+                        <div data-slot="ring-legend">
                             {status.shards.map((s, idx) => (
-                                <span key={s.addr} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                                    <span
-                                        style={{
-                                            width: '8px',
-                                            height: '8px',
-                                            borderRadius: '999px',
-                                            background: shardColor(idx),
-                                        }}
-                                    />
+                                <span key={s.addr} data-slot="ring-legend-item">
+                                    <span data-slot="ring-legend-dot" style={{ background: shardColor(idx) }} />
                                     <span>shard-{idx}</span>
                                 </span>
                             ))}
@@ -246,15 +231,7 @@ export function ClusterView({
                             </span>
                         </div>
                         {sh.error ? (
-                            <div
-                                style={{
-                                    fontFamily: 'var(--font-mono)',
-                                    fontSize: '11.5px',
-                                    color: 'var(--color-crimson)',
-                                }}
-                            >
-                                {sh.error}
-                            </div>
+                            <div data-slot="shard-error">{sh.error}</div>
                         ) : (
                             <div data-slot="metrics">
                                 <div data-slot="metric-box">

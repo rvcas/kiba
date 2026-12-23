@@ -45,9 +45,13 @@ filter_time_and_severity :: proc(
 	dst := out.indices
 
 	matched := u32(0)
+	dst_cap := u32(len(dst))
 	for i := 0; i < n; i += 1 {
 		t := ts[i]
 		if t >= start_ns && t <= end_ns && sev[i] >= min_severity {
+			if matched >= dst_cap {
+				break
+			}
 			dst[matched] = u32(i)
 			matched += 1
 		}

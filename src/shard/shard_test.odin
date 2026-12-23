@@ -278,3 +278,127 @@ test_shard_auto_flush_mmap_pruning_compaction_and_ttl :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.segments[0].reader.header.row_count, u64(24))
 	}
 }
+
+@(test)
+test_manifest_orphan_cleanup_prune_and_chunked_export :: proc(t: ^testing.T) {
+	tmp_dir, derr := os.make_directory_temp("", "kiba-manifest-test-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp must succeed")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	opts := shard_options_default()
+	opts.memtable_max_rows = 4096
+	opts.sync_mode = .Flush
+	opts.write_opts.granule_rows = 64
+
+	pb := batch.payload_builder_init()
+	defer batch.payload_builder_destroy(&pb)
+
+	TOTAL_ROWS :: 2150
+	// 1. Ingest > 2,000 rows, flush to MANIFEST-tracked .kseg, verify chunked export & digests.
+	{
+		s, _, ok := shard_open(tmp_dir, opts)
+		testing.expect(t, ok, "shard_open must succeed")
+		defer shard_close(&s)
+
+		for i := 0; i < TOTAL_ROWS; i += 1 {
+			batch.payload_builder_reset(&pb)
+			batch.payload_put_str(&pb, "service", "alpha" if (i % 2 == 0) else "beta")
+			batch.payload_put_i64(&pb, "seq", i64(i))
+			testing.expect(
+				t,
+				shard_append(
+					&s,
+					batch.Event_Envelope{
+						timestamp_ns = i64(10_000_000 + i * 1000),
+						shard_key    = u64(i * 13 + 7),
+						kind         = .Log,
+						severity     = 9,
+					},
+					batch.payload_builder_bytes(&pb),
+				),
+				"shard_append must succeed",
+			)
+		}
+		testing.expect(t, shard_flush(&s), "shard_flush must succeed")
+
+		digests := shard_vbucket_digests(&s)
+		total_digest_rows: u64 = 0
+		for d in digests {
+			total_digest_rows += u64(d.row_count)
+		}
+		testing.expect_value(t, total_digest_rows, u64(TOTAL_ROWS))
+
+		// Paginated chunked export with max_rows = 300 must emit all TOTAL_ROWS without loss.
+		all_mask := ~u64(0)
+		buf := make([dynamic]u8)
+		defer delete(buf)
+		skip: u64 = 0
+		exported_total: u64 = 0
+		chunks := 0
+		for {
+			emitted, has_more, eok := shard_export_vbuckets_chunk(&s, all_mask, skip, 16 * 1024 * 1024, 300, &buf)
+			testing.expect(t, eok, "shard_export_vbuckets_chunk must succeed")
+			if emitted == 0 {
+				break
+			}
+			exported_total += u64(emitted)
+			skip += u64(emitted)
+			chunks += 1
+			if !has_more {
+				break
+			}
+		}
+		testing.expect_value(t, exported_total, u64(TOTAL_ROWS))
+		testing.expect(t, chunks >= 8, "expected multiple chunks when exporting 2150 rows at max_rows=300")
+
+		// Prune keeping only even vbuckets (0x5555555555555555) and check remaining rows match digest sum.
+		keep_mask: u64 = 0x5555555555555555
+		expected_kept: u64 = 0
+		expected_pruned: u64 = 0
+		for vb := 0; vb < len(digests); vb += 1 {
+			if (keep_mask & (u64(1) << u64(vb))) != 0 {
+				expected_kept += u64(digests[vb].row_count)
+			} else {
+				expected_pruned += u64(digests[vb].row_count)
+			}
+		}
+		pruned, pok := shard_prune_vbuckets(&s, keep_mask)
+		testing.expect(t, pok, "shard_prune_vbuckets must succeed")
+		testing.expect_value(t, pruned, expected_pruned)
+		testing.expect_value(t, shard_stats(&s).total_segment_rows, expected_kept)
+	}
+
+	// 2. Plant orphan .kseg and .kseg.tmp files not listed in MANIFEST -> reopen must remove both.
+	orphan_kseg := join_path(tmp_dir, "seg_00009999_L0_1_2.kseg")
+	defer delete(orphan_kseg)
+	orphan_tmp := join_path(tmp_dir, "seg_00009998_L0_1_2.kseg.tmp")
+	defer delete(orphan_tmp)
+	dummy := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	testing.expect(t, os.write_entire_file(orphan_kseg, dummy[:]) == nil, "write orphan kseg")
+	testing.expect(t, os.write_entire_file(orphan_tmp, dummy[:]) == nil, "write orphan tmp")
+
+	{
+		s, info, ok := shard_open(tmp_dir, opts)
+		testing.expect(t, ok, "reopen with MANIFEST and orphans must succeed")
+		defer shard_close(&s)
+
+		_, e1 := os.stat(orphan_kseg, context.allocator)
+		_, e2 := os.stat(orphan_tmp, context.allocator)
+		testing.expect(t, e1 != nil, "orphan .kseg not in MANIFEST must be cleaned up")
+		testing.expect(t, e2 != nil, "orphan .kseg.tmp must be cleaned up")
+		testing.expect_value(t, info.segments_loaded, u32(1))
+
+		// Verify kept rows persisted intact via MANIFEST.
+		digests := shard_vbucket_digests(&s)
+		keep_mask: u64 = 0x5555555555555555
+		for vb := 0; vb < len(digests); vb += 1 {
+			if (keep_mask & (u64(1) << u64(vb))) == 0 {
+				testing.expect_value(t, u64(digests[vb].row_count), u64(0))
+			}
+		}
+		testing.expect(t, shard_stats(&s).total_segment_rows > 0, "kept rows must survive reopen")
+	}
+}

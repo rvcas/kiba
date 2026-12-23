@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rvcas/kiba/deploy/operator/internal/api"
@@ -23,12 +25,18 @@ import (
 const (
 	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+	defaultTokenTTL         = 60 * time.Second
 )
 
 type Client struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
+	baseURL       string
+	httpClient    *http.Client
+	tokenPath     string
+	tokenTTL      time.Duration
+	tokenMu       sync.RWMutex
+	token         string
+	tokenLoadedAt time.Time
+	authHealthy   atomic.Bool
 }
 
 // NewClient constructs a Kubernetes REST client targeting an explicit apiserver URL (e.g. kubectl proxy or mock server).
@@ -36,14 +44,16 @@ func NewClient(baseURL, bearerToken string, httpClient *http.Client) *Client {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Client{
+	c := &Client{
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		token:      bearerToken,
 		httpClient: httpClient,
 	}
+	c.authHealthy.Store(true)
+	return c
 }
 
-// NewInClusterClient configures TLS and bearer-token auth from the Pod's mounted ServiceAccount.
+// NewInClusterClient configures TLS and rotating bearer-token auth from the Pod's mounted ServiceAccount.
 func NewInClusterClient() (*Client, error) {
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	port := os.Getenv("KUBERNETES_SERVICE_PORT")
@@ -75,23 +85,63 @@ func NewInClusterClient() (*Client, error) {
 		},
 	}
 
-	return &Client{
-		baseURL:    "https://" + net.JoinHostPort(host, port),
-		token:      strings.TrimSpace(string(tokenBytes)),
-		httpClient: hc,
-	}, nil
+	c := &Client{
+		baseURL:       "https://" + net.JoinHostPort(host, port),
+		tokenPath:     serviceAccountTokenPath,
+		tokenTTL:      defaultTokenTTL,
+		token:         strings.TrimSpace(string(tokenBytes)),
+		tokenLoadedAt: time.Now(),
+		httpClient:    hc,
+	}
+	c.authHealthy.Store(true)
+	return c, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path, contentType string, body any) (int, []byte, error) {
-	var bodyReader io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return 0, nil, err
+// AuthHealthy reports whether the client's bearer token authentication is currently healthy.
+func (c *Client) AuthHealthy() bool {
+	return c.authHealthy.Load()
+}
+
+func (c *Client) currentToken(forceReload bool) (string, error) {
+	if c.tokenPath == "" {
+		return c.token, nil
+	}
+	ttl := c.tokenTTL
+	if ttl <= 0 {
+		ttl = defaultTokenTTL
+	}
+	if !forceReload {
+		c.tokenMu.RLock()
+		if c.token != "" && time.Since(c.tokenLoadedAt) < ttl {
+			tok := c.token
+			c.tokenMu.RUnlock()
+			return tok, nil
 		}
-		bodyReader = bytes.NewReader(b)
+		c.tokenMu.RUnlock()
 	}
 
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
+	if !forceReload && c.token != "" && time.Since(c.tokenLoadedAt) < ttl {
+		return c.token, nil
+	}
+	raw, err := os.ReadFile(c.tokenPath)
+	if err != nil {
+		c.authHealthy.Store(false)
+		return "", fmt.Errorf("reload serviceaccount token: %w", err)
+	}
+	tok := strings.TrimSpace(string(raw))
+	c.token = tok
+	c.tokenLoadedAt = time.Now()
+	c.authHealthy.Store(true)
+	return tok, nil
+}
+
+func (c *Client) doOnce(ctx context.Context, method, path, contentType string, bodyBytes []byte, tok string) (int, []byte, error) {
+	var bodyReader io.Reader
+	if bodyBytes != nil {
+		bodyReader = bytes.NewReader(bodyBytes)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
 	if err != nil {
 		return 0, nil, err
@@ -100,8 +150,8 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body 
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -115,6 +165,41 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body 
 		return resp.StatusCode, nil, err
 	}
 	return resp.StatusCode, respBody, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path, contentType string, body any) (int, []byte, error) {
+	var bodyBytes []byte
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyBytes = b
+	}
+
+	tok, err := c.currentToken(false)
+	if err != nil {
+		return 0, nil, err
+	}
+	code, respBody, err := c.doOnce(ctx, method, path, contentType, bodyBytes, tok)
+	if err != nil {
+		return code, respBody, err
+	}
+	if code == http.StatusUnauthorized && c.tokenPath != "" {
+		newTok, rerr := c.currentToken(true)
+		if rerr == nil {
+			code, respBody, err = c.doOnce(ctx, method, path, contentType, bodyBytes, newTok)
+			if err != nil {
+				return code, respBody, err
+			}
+		}
+	}
+	if code == http.StatusUnauthorized {
+		c.authHealthy.Store(false)
+	} else {
+		c.authHealthy.Store(true)
+	}
+	return code, respBody, nil
 }
 
 // ListKibaClusters lists all KibaCluster CRs in namespace (or across all namespaces if empty).
@@ -178,8 +263,11 @@ func (c *Client) ApplyResourceWithPatch(ctx context.Context, collectionPath, nam
 type WorkloadStatus struct {
 	Generation         int64
 	ObservedGeneration int64
+	Replicas           int32
 	ReadyReplicas      int32
+	AvailableReplicas  int32
 	UpdatedReplicas    int32
+	CurrentReplicas    int32
 }
 
 // GetWorkloadStatus reads generation and replica status from a StatefulSet or Deployment.
@@ -200,8 +288,11 @@ func (c *Client) GetWorkloadStatus(ctx context.Context, itemPath string) (Worklo
 		} `json:"metadata"`
 		Status struct {
 			ObservedGeneration int64 `json:"observedGeneration"`
+			Replicas           int32 `json:"replicas"`
 			ReadyReplicas      int32 `json:"readyReplicas"`
+			AvailableReplicas  int32 `json:"availableReplicas"`
 			UpdatedReplicas    int32 `json:"updatedReplicas"`
+			CurrentReplicas    int32 `json:"currentReplicas"`
 		} `json:"status"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -210,8 +301,11 @@ func (c *Client) GetWorkloadStatus(ctx context.Context, itemPath string) (Worklo
 	return WorkloadStatus{
 		Generation:         payload.Metadata.Generation,
 		ObservedGeneration: payload.Status.ObservedGeneration,
+		Replicas:           payload.Status.Replicas,
 		ReadyReplicas:      payload.Status.ReadyReplicas,
+		AvailableReplicas:  payload.Status.AvailableReplicas,
 		UpdatedReplicas:    payload.Status.UpdatedReplicas,
+		CurrentReplicas:    payload.Status.CurrentReplicas,
 	}, nil
 }
 

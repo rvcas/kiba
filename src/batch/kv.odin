@@ -96,12 +96,18 @@ pb_write_header :: #force_inline proc(dst: [^]u8, key: string, t: Attr_Type) -> 
 }
 
 payload_put_null :: #force_inline proc(pb: ^Payload_Builder, key: string) {
+	if len(key) > int(max(u16)) || pb.field_count == max(u16) {
+		return
+	}
 	dst := pb_alloc(pb, 3 + len(key))
 	_ = pb_write_header(dst, key, .Null)
 	pb.field_count += 1
 }
 
 payload_put_bool :: #force_inline proc(pb: ^Payload_Builder, key: string, v: bool) {
+	if len(key) > int(max(u16)) || pb.field_count == max(u16) {
+		return
+	}
 	dst := pb_alloc(pb, 4 + len(key))
 	p := pb_write_header(dst, key, .Bool)
 	p[0] = u8(1 if v else 0)
@@ -109,6 +115,9 @@ payload_put_bool :: #force_inline proc(pb: ^Payload_Builder, key: string, v: boo
 }
 
 payload_put_i64 :: #force_inline proc(pb: ^Payload_Builder, key: string, v: i64) {
+	if len(key) > int(max(u16)) || pb.field_count == max(u16) {
+		return
+	}
 	dst := pb_alloc(pb, 11 + len(key))
 	p := pb_write_header(dst, key, .Int64)
 	intrinsics.unaligned_store((^i64le)(p), i64le(v))
@@ -116,6 +125,9 @@ payload_put_i64 :: #force_inline proc(pb: ^Payload_Builder, key: string, v: i64)
 }
 
 payload_put_f64 :: #force_inline proc(pb: ^Payload_Builder, key: string, v: f64) {
+	if len(key) > int(max(u16)) || pb.field_count == max(u16) {
+		return
+	}
 	dst := pb_alloc(pb, 11 + len(key))
 	p := pb_write_header(dst, key, .Float64)
 	intrinsics.unaligned_store((^f64le)(p), f64le(v))
@@ -123,6 +135,9 @@ payload_put_f64 :: #force_inline proc(pb: ^Payload_Builder, key: string, v: f64)
 }
 
 payload_put_str :: #force_inline proc(pb: ^Payload_Builder, key: string, v: string) {
+	if len(key) > int(max(u16)) || len(v) > int(max(u32)) || pb.field_count == max(u16) {
+		return
+	}
 	vlen := len(v)
 	dst := pb_alloc(pb, 7 + len(key) + vlen)
 	p := pb_write_header(dst, key, .String)

@@ -5,7 +5,7 @@ import { CommandPalette, type PaletteAction } from './components/CommandPalette'
 import { Menu } from './components/ui/Menu';
 import { Select, type SelectOption } from './components/ui/Select';
 import { Tabs, type TabOption } from './components/ui/Tabs';
-import { type TimeWindow, type UIStatusResponse, fetchUIStatus, replaceWindowPrefix } from './lib/api';
+import { type TimeWindow, type UIStatusResponse, escapeKqlString, fetchUIStatus, replaceWindowPrefix } from './lib/api';
 import { seedDemoTraffic } from './lib/seed';
 import { ClusterView } from './views/ClusterView';
 import { ExplorerView, KQL_PRESETS } from './views/ExplorerView';
@@ -52,10 +52,13 @@ export function App() {
     const [refreshRate, setRefreshRate] = useState<RefreshRate>('off');
     const [refreshNonce, setRefreshNonce] = useState<number>(0);
     const [status, setStatus] = useState<UIStatusResponse | null>(null);
+    const [disconnected, setDisconnected] = useState<boolean>(false);
     const [theme, setTheme] = useState<ThemeMode>(initialTheme);
     const [paletteOpen, setPaletteOpen] = useState(false);
     const [seeding, setSeeding] = useState(false);
     const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+    const isReadonly = status?.readonly ?? true;
 
     const notify = useCallback((tone: 'ok' | 'error', title: string, detail?: string) => {
         const id = Date.now() + Math.random();
@@ -65,31 +68,31 @@ export function App() {
         }, 4500);
     }, []);
 
-    const loadStatus = useCallback(async () => {
+    const loadStatus = useCallback(async (signal?: AbortSignal) => {
         try {
-            const s = await fetchUIStatus();
+            const s = await fetchUIStatus(signal);
             setStatus(s);
-        } catch {
-            // Keep last known status while polling.
+            setDisconnected(false);
+        } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
+            setDisconnected(true);
         }
     }, []);
 
     useEffect(() => {
-        void loadStatus();
+        const ctrl = new AbortController();
+        void loadStatus(ctrl.signal);
+        const ms = refreshRate === '5s' ? 5000 : refreshRate === '15s' ? 15000 : 5000;
         const id = window.setInterval(() => {
-            void loadStatus();
-        }, 5000);
-        return () => window.clearInterval(id);
-    }, [loadStatus]);
-
-    useEffect(() => {
-        if (refreshRate === 'off') return;
-        const ms = refreshRate === '5s' ? 5000 : 15000;
-        const id = window.setInterval(() => {
-            setRefreshNonce((n) => n + 1);
-            void loadStatus();
+            if (refreshRate !== 'off') {
+                setRefreshNonce((n) => n + 1);
+            }
+            void loadStatus(ctrl.signal);
         }, ms);
-        return () => window.clearInterval(id);
+        return () => {
+            ctrl.abort();
+            window.clearInterval(id);
+        };
     }, [refreshRate, loadStatus]);
 
     useEffect(() => {
@@ -128,7 +131,7 @@ export function App() {
 
     const handleExploreService = useCallback(
         (service: string) => {
-            const escaped = service.replace(/"/g, '\\"');
+            const escaped = escapeKqlString(service);
             setDsl(`${timeWindow} | service == "${escaped}" | sort(ts, desc) | take(100)`);
             setView('explorer');
             setRefreshNonce((n) => n + 1);
@@ -137,7 +140,7 @@ export function App() {
     );
 
     const handleSeedDemo = useCallback(async () => {
-        if (seeding) return;
+        if (seeding || isReadonly) return;
         setSeeding(true);
         try {
             const res = await seedDemoTraffic();
@@ -153,7 +156,7 @@ export function App() {
         } finally {
             setSeeding(false);
         }
-    }, [seeding, notify, loadStatus]);
+    }, [seeding, isReadonly, notify, loadStatus]);
 
     const paletteActions = useMemo<PaletteAction[]>(
         () => [
@@ -183,7 +186,7 @@ export function App() {
                     setRefreshNonce((n) => n + 1);
                 },
             })),
-            ...(status?.readonly
+            ...(isReadonly
                 ? []
                 : [
                       {
@@ -202,14 +205,17 @@ export function App() {
                 run: toggleTheme,
             },
         ],
-        [timeWindow, status?.readonly, handleSeedDemo, theme, toggleTheme],
+        [timeWindow, isReadonly, handleSeedDemo, theme, toggleTheme],
     );
 
     const healthyCount = status ? status.shards.filter((s) => s.healthy).length : 0;
     const totalShards = status ? status.shards.length : 0;
-    const pillLabel = status
-        ? `${status.status === 'ok' ? 'OK' : status.status === 'degraded_ha' ? 'DEGRADED HA' : 'DEGRADED'} · ${healthyCount}/${totalShards} · RF=${status.replication_factor}`
-        : 'connecting…';
+    const pillState = disconnected ? 'degraded' : (status?.status ?? 'connecting');
+    const pillLabel = disconnected
+        ? 'disconnected'
+        : status
+          ? `${status.status === 'ok' ? 'OK' : status.status === 'degraded_ha' ? 'DEGRADED HA' : 'DEGRADED'} · ${healthyCount}/${totalShards} · RF=${status.replication_factor}`
+          : 'connecting…';
 
     return (
         <div data-component="shell">
@@ -221,7 +227,7 @@ export function App() {
                         <button
                             type="button"
                             data-component="status-pill"
-                            data-state={status?.status ?? 'connecting'}
+                            data-state={pillState}
                             onClick={() => setView('cluster')}
                             title="Inspect cluster health, RF placement ring, and storage segments"
                         >
@@ -266,7 +272,7 @@ export function App() {
                                 },
                             ]}
                         />
-                        {!status?.readonly && (
+                        {!isReadonly && (
                             <button
                                 type="button"
                                 data-component="btn"
@@ -292,7 +298,16 @@ export function App() {
                 </header>
             </div>
 
-            <main data-slot="frame" data-slot-main="" style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+            {disconnected && (
+                <div data-component="disconnect-banner" role="status">
+                    <span>Lost connection to Kiba gateway — retrying every 5s…</span>
+                    <button type="button" data-component="btn" onClick={() => void loadStatus()}>
+                        Retry now
+                    </button>
+                </div>
+            )}
+
+            <main data-slot="frame" data-main="">
                 {view === 'explorer' && (
                     <ExplorerView
                         dsl={dsl}
@@ -300,6 +315,7 @@ export function App() {
                         timeWindow={timeWindow}
                         themeKey={theme}
                         refreshNonce={refreshNonce}
+                        readonly={isReadonly}
                         onOpenTrace={handleOpenTrace}
                         onSeedDemo={() => void handleSeedDemo()}
                         seeding={seeding}
@@ -310,6 +326,7 @@ export function App() {
                         activeTraceId={activeTraceId}
                         onSelectTrace={setActiveTraceId}
                         refreshNonce={refreshNonce}
+                        readonly={isReadonly}
                         onExploreService={handleExploreService}
                         onSeedDemo={() => void handleSeedDemo()}
                         seeding={seeding}

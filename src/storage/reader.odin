@@ -57,15 +57,31 @@ scan_scratch_destroy :: proc(s: ^Scan_Scratch, allocator := context.allocator) {
 
 @(private)
 slice_view :: proc(raw: []u8, offset: u64, count: int, $T: typeid) -> (res: []T, ok: bool) {
+	if count < 0 {
+		return nil, false
+	}
 	if count == 0 {
 		return nil, true
 	}
-	byte_len := u64(count) * u64(size_of(T))
-	if offset > u64(len(raw)) || byte_len > u64(len(raw))-offset {
+	if offset > u64(len(raw)) {
 		return nil, false
 	}
+	if u64(count) > (u64(len(raw))-offset)/u64(size_of(T)) {
+		return nil, false
+	}
+	when align_of(T) > 1 {
+		if (uintptr(raw_data(raw)) + uintptr(offset)) % align_of(T) != 0 {
+			return nil, false
+		}
+	}
+	byte_len := u64(count) * u64(size_of(T))
 	bytes := raw[offset : offset+byte_len]
 	return slice.reinterpret([]T, bytes), true
+}
+
+@(private)
+is_pow2_u32 :: proc(v: u32) -> bool {
+	return v > 0 && (v & (v - 1)) == 0
 }
 
 // segment_open validates a .kseg v1 byte buffer and initializes zero-copy typed views over all sections.
@@ -89,6 +105,9 @@ segment_open :: proc(raw: []u8, verify_checksum := true) -> (r: Segment_Reader, 
 	}
 	dir := (^Envelope_Directory)(&raw[hdr.directory_offset])^
 
+	if hdr.row_count > u64(max(i32)) || hdr.granule_count > u32(max(i32)) || hdr.promoted_col_count > u32(max(i32)) {
+		return {}, false
+	}
 	n := int(hdr.row_count)
 	gc := int(hdr.granule_count)
 	pc := int(hdr.promoted_col_count)
@@ -101,18 +120,34 @@ segment_open :: proc(raw: []u8, verify_checksum := true) -> (r: Segment_Reader, 
 		return r, true
 	}
 
+	if dir.sparse_data_len > u64(len(raw)) || dir.key_names_len > u64(len(raw)) {
+		return {}, false
+	}
+
 	r.granules, ok = slice_view(raw, dir.granule_meta_offset, gc, Granule_Meta)
 	if !ok {
 		return {}, false
 	}
 
 	if dir.trace_bloom_blocks_per_gran > 0 {
+		if !is_pow2_u32(dir.trace_bloom_blocks_per_gran) {
+			return {}, false
+		}
+		if u64(gc) > u64(max(i32))/u64(dir.trace_bloom_blocks_per_gran) {
+			return {}, false
+		}
 		r.trace_blooms, ok = slice_view(raw, dir.trace_bloom_offset, gc * int(dir.trace_bloom_blocks_per_gran), Bloom_Block)
 		if !ok {
 			return {}, false
 		}
 	}
 	if dir.trigram_bloom_blocks_per_gran > 0 {
+		if !is_pow2_u32(dir.trigram_bloom_blocks_per_gran) {
+			return {}, false
+		}
+		if u64(gc) > u64(max(i32))/u64(dir.trigram_bloom_blocks_per_gran) {
+			return {}, false
+		}
 		r.trigram_blooms, ok = slice_view(raw, dir.trigram_bloom_offset, gc * int(dir.trigram_bloom_blocks_per_gran), Bloom_Block)
 		if !ok {
 			return {}, false
@@ -156,6 +191,108 @@ segment_open :: proc(raw: []u8, verify_checksum := true) -> (r: Segment_Reader, 
 	r.key_names, ok = slice_view(raw, dir.key_names_offset, int(dir.key_names_len), u8)
 	if !ok {
 		return {}, false
+	}
+
+	// Validate granule metadata ranges and block references.
+	raw_len := u64(len(raw))
+	for gm in r.granules {
+		if u64(gm.row_offset) > u64(n) || u64(gm.row_count) > u64(n)-u64(gm.row_offset) {
+			return {}, false
+		}
+		if gm.row_count > hdr.granule_rows {
+			return {}, false
+		}
+		if gm.ts_block_offset > raw_len || u64(gm.ts_block_len) > raw_len-gm.ts_block_offset {
+			return {}, false
+		}
+	}
+
+	// Validate sparse_offsets monotonicity and bounds.
+	sparse_len := u32(len(r.sparse_data))
+	prev_sp: u32 = 0
+	for i := 0; i <= n; i += 1 {
+		off := r.sparse_offsets[i]
+		if off < prev_sp || off > sparse_len {
+			return {}, false
+		}
+		prev_sp = off
+	}
+
+	// Validate every promoted column descriptor and its interior tables.
+	for ci := 0; ci < pc; ci += 1 {
+		desc := r.col_descs[ci]
+		if u64(desc.name_offset) > u64(len(r.key_names)) || u64(desc.name_len) > u64(len(r.key_names))-u64(desc.name_offset) {
+			return {}, false
+		}
+		if desc.attr_type > u8(batch.Attr_Type.String) {
+			return {}, false
+		}
+		if _, pok := segment_col_presence(&r, ci); !pok {
+			return {}, false
+		}
+		switch batch.Attr_Type(desc.attr_type) {
+		case .Int64:
+			if _, zok := segment_col_i64_zones(&r, ci); !zok {
+				return {}, false
+			}
+			blocks, bok := segment_col_i64_blocks(&r, ci)
+			if !bok {
+				return {}, false
+			}
+			for b in blocks {
+				if b.offset > raw_len || u64(b.len) > raw_len-b.offset {
+					return {}, false
+				}
+			}
+		case .Float64:
+			if _, zok := segment_col_f64_zones(&r, ci); !zok {
+				return {}, false
+			}
+			if _, vok := segment_col_f64_values(&r, ci); !vok {
+				return {}, false
+			}
+		case .Bool:
+			if _, bok := segment_col_bool_bits(&r, ci); !bok {
+				return {}, false
+			}
+		case .String:
+			if desc.dict_bit_width > 32 {
+				return {}, false
+			}
+			if desc.bloom_blocks_per_gran > 0 {
+				if !is_pow2_u32(u32(desc.bloom_blocks_per_gran)) {
+					return {}, false
+				}
+				if _, bok := segment_col_str_blooms(&r, ci); !bok {
+					return {}, false
+				}
+			}
+			blocks, bok := segment_col_str_blocks(&r, ci)
+			if !bok {
+				return {}, false
+			}
+			for g := 0; g < gc; g += 1 {
+				b := blocks[g]
+				rc := int(r.granules[g].row_count)
+				need := u64(bitpack_byte_len(rc, desc.dict_bit_width))
+				if b.offset > raw_len || u64(b.len) > raw_len-b.offset || u64(b.len) < need {
+					return {}, false
+				}
+			}
+			offs, dbytes, dok := segment_col_str_dict(&r, ci)
+			if !dok {
+				return {}, false
+			}
+			dlen := u32(len(dbytes))
+			prev_d: u32 = 0
+			for d := 0; d < len(offs); d += 1 {
+				if offs[d] < prev_d || offs[d] > dlen {
+					return {}, false
+				}
+				prev_d = offs[d]
+			}
+		case .Null:
+		}
 	}
 
 	return r, true
@@ -257,8 +394,14 @@ segment_col_str_dict :: proc(r: ^Segment_Reader, col_idx: int) -> (offsets: []u3
 }
 
 segment_col_str_dict_value :: proc(offsets: []u32, bytes: []u8, dict_id: u32) -> string {
+	if int(dict_id) + 1 >= len(offsets) {
+		return ""
+	}
 	start := int(offsets[dict_id])
 	end := int(offsets[dict_id+1])
+	if start > end || end > len(bytes) {
+		return ""
+	}
 	return string(bytes[start:end])
 }
 

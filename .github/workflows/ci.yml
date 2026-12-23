@@ -98,6 +98,9 @@ jobs:
       - name: Static checks (odin check -vet, go vet, and Vite+ vp check)
         run: just check
 
+      - name: Build embedded Web UI bundle
+        run: just ui-build
+
       - name: Unit tests (Odin memory-tracked + Go -race + Operator -race)
         run: just test
 

@@ -395,8 +395,30 @@ func TestGatewayEmbeddedUIAndStatus(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Fatalf("expected text/html on GET /, got %q", ct)
 	}
-	if !strings.Contains(strings.ToLower(string(body)), "kiba") {
-		t.Fatalf("expected Kiba UI HTML on GET /, got: %s", string(body))
+	if !strings.Contains(string(body), `<div id="root"></div>`) {
+		t.Fatalf("expected built Vite+ UI HTML with root div on GET /, got: %s", string(body))
+	}
+
+	// Ensure API routes and missing assets/dotfiles return 404 instead of SPA index.html.
+	for _, tc := range []struct {
+		path   string
+		wantCT string
+	}{
+		{"/v1/nonexistent", "application/json"},
+		{"/assets/missing.js", "text/plain"},
+		{"/.gitkeep", "text/plain"},
+	} {
+		nr, err := http.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		_ = nr.Body.Close()
+		if nr.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status=%d, want 404", tc.path, nr.StatusCode)
+		}
+		if ct := nr.Header.Get("Content-Type"); !strings.Contains(ct, tc.wantCT) {
+			t.Fatalf("GET %s Content-Type=%q, want substring %q", tc.path, ct, tc.wantCT)
+		}
 	}
 
 	sResp, err := http.Get(ts.URL + "/v1/ui/status")
@@ -427,6 +449,108 @@ func TestGatewayEmbeddedUIAndStatus(t *testing.T) {
 	for vb, owners := range st.Ring {
 		if len(owners) != 2 || owners[0] == owners[1] {
 			t.Fatalf("unexpected owners for vbucket %d: %v", vb, owners)
+		}
+	}
+}
+
+func TestGatewayReadonlyAndAdminTokenAuth(t *testing.T) {
+	coord, err := cluster.NewCoordinatorWithRF([]string{"127.0.0.1:1", "127.0.0.1:2"}, 1, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewCoordinatorWithRF: %v", err)
+	}
+	defer coord.Close()
+	reg := metrics.NewRegistry()
+
+	// 1. Readonly without admin token blocks all /v1/admin/* with 403.
+	roSrv := httptest.NewServer(newHTTPHandlerWithConfig(coord, reg, gatewayConfig{uiReadonly: true}))
+	defer roSrv.Close()
+	for _, path := range []string{"/v1/admin/flush", "/v1/admin/compact", "/v1/admin/rebalance", "/v1/admin/drain"} {
+		resp, err := http.Post(roSrv.URL+path, "application/json", strings.NewReader(`{"target_shards":1}`))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("readonly POST %s status=%d, want 403", path, resp.StatusCode)
+		}
+	}
+
+	// 2. Admin token enforces 401 missing, 403 wrong, and allows matching Bearer token past guard.
+	tokSrv := httptest.NewServer(newHTTPHandlerWithConfig(coord, reg, gatewayConfig{
+		uiReadonly: true,
+		adminToken: "s3cr3t-token",
+	}))
+	defer tokSrv.Close()
+
+	respNoTok, err := http.Post(tokSrv.URL+"/v1/admin/flush", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST no token: %v", err)
+	}
+	_ = respNoTok.Body.Close()
+	if respNoTok.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing bearer token status=%d, want 401", respNoTok.StatusCode)
+	}
+
+	reqBad, _ := http.NewRequest(http.MethodPost, tokSrv.URL+"/v1/admin/flush", nil)
+	reqBad.Header.Set("Authorization", "Bearer wrong-token")
+	respBad, err := http.DefaultClient.Do(reqBad)
+	if err != nil {
+		t.Fatalf("POST bad token: %v", err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusForbidden {
+		t.Fatalf("invalid bearer token status=%d, want 403", respBad.StatusCode)
+	}
+
+	// Matching token passes auth guard and reaches handler validation (400 for bad target_shards on drain).
+	reqGood, _ := http.NewRequest(http.MethodPost, tokSrv.URL+"/v1/admin/drain", strings.NewReader(`{"target_shards":99}`))
+	reqGood.Header.Set("Authorization", "Bearer s3cr3t-token")
+	reqGood.Header.Set("Content-Type", "application/json")
+	respGood, err := http.DefaultClient.Do(reqGood)
+	if err != nil {
+		t.Fatalf("POST valid token: %v", err)
+	}
+	_ = respGood.Body.Close()
+	if respGood.StatusCode != http.StatusBadRequest {
+		t.Fatalf("valid bearer token drain validation status=%d, want 400", respGood.StatusCode)
+	}
+
+	// 3. disablePublicAdmin blocks public listener with 403 even with valid token.
+	pubDisabled := httptest.NewServer(newHTTPHandlerWithConfig(coord, reg, gatewayConfig{
+		adminToken:         "s3cr3t-token",
+		disablePublicAdmin: true,
+	}))
+	defer pubDisabled.Close()
+	reqDis, _ := http.NewRequest(http.MethodPost, pubDisabled.URL+"/v1/admin/flush", nil)
+	reqDis.Header.Set("Authorization", "Bearer s3cr3t-token")
+	respDis, err := http.DefaultClient.Do(reqDis)
+	if err != nil {
+		t.Fatalf("POST disabled public admin: %v", err)
+	}
+	_ = respDis.Body.Close()
+	if respDis.StatusCode != http.StatusForbidden {
+		t.Fatalf("disabled public admin status=%d, want 403", respDis.StatusCode)
+	}
+}
+
+func TestGatewayOversizedBody413(t *testing.T) {
+	coord, err := cluster.NewCoordinatorWithRF([]string{"127.0.0.1:1"}, 1, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewCoordinatorWithRF: %v", err)
+	}
+	defer coord.Close()
+	ts := httptest.NewServer(newHTTPHandler(coord, metrics.NewRegistry()))
+	defer ts.Close()
+
+	oversized := bytes.Repeat([]byte("a"), (1<<20)+16)
+	for _, path := range []string{"/v1/query", "/v1/query/plan", "/v1/admin/drain"} {
+		resp, err := http.Post(ts.URL+path, "text/plain", bytes.NewReader(oversized))
+		if err != nil {
+			t.Fatalf("POST %s oversized: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST %s oversized status=%d, want 413", path, resp.StatusCode)
 		}
 	}
 }

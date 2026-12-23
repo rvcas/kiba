@@ -42,6 +42,10 @@ func main() {
 		_, _ = fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !client.AuthHealthy() {
+			http.Error(w, "serviceaccount auth unhealthy", http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = fmt.Fprintln(w, "ok")
 	})
 	healthSrv := &http.Server{
@@ -57,13 +61,17 @@ func main() {
 	}()
 
 	reconcileOnce := func() {
-		clusters, err := client.ListKibaClusters(ctx, *namespace)
+		listCtx, listCancel := context.WithTimeout(ctx, 30*time.Second)
+		clusters, err := client.ListKibaClusters(listCtx, *namespace)
+		listCancel()
 		if err != nil {
 			log.Printf("list KibaClusters error: %v", err)
 			return
 		}
 		for _, cl := range clusters {
-			st, err := reconciler.ReconcileCluster(ctx, client, cl)
+			rCtx, rCancel := context.WithTimeout(ctx, 2*time.Minute)
+			st, err := reconciler.ReconcileCluster(rCtx, client, cl)
+			rCancel()
 			if err != nil {
 				log.Printf("reconcile %s/%s failed: %v", cl.Metadata.Namespace, cl.Metadata.Name, err)
 				continue

@@ -269,6 +269,33 @@ agg_slot_finalize :: proc(slot: ^Agg_Slot, op: Agg_Op, group_rows: u64) -> f64 {
 // ---------------------------------------------------------------------------
 
 @(private)
+write_escaped_quoted_str :: proc(b: ^strings.Builder, s: string) {
+	strings.write_byte(b, '"')
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		switch ch {
+		case '"':  strings.write_string(b, `\"`)
+		case '\\': strings.write_string(b, `\\`)
+		case '\n': strings.write_string(b, `\n`)
+		case '\r': strings.write_string(b, `\r`)
+		case '\t': strings.write_string(b, `\t`)
+		case:      strings.write_byte(b, ch)
+		}
+	}
+	strings.write_byte(b, '"')
+}
+
+@(private)
+length_prefixed_key_write :: #force_inline proc(b: ^strings.Builder, part: string) {
+	lb: [4]u8
+	intrinsics.unaligned_store((^u32le)(raw_data(lb[:])), u32le(len(part)))
+	strings.write_bytes(b, lb[:])
+	if len(part) > 0 {
+		strings.write_string(b, part)
+	}
+}
+
+@(private)
 Bound_Expr :: struct {
 	col_idx:          int, // -1 if envelope or not promoted (sparse fallback)
 	col_type:         batch.Attr_Type,
@@ -276,8 +303,20 @@ Bound_Expr :: struct {
 	str_dict_missing: bool, // true if promoted String == / ~= literal absent from segment dictionary
 	str_dict_hash:    u64,
 	trace_hash:       u64,
+	trace_is_zero:    bool,
+	dict_match:       []bool, // precomputed once per segment for non-Eq promoted string predicates
 	tri_hashes:       [16]u64,
 	tri_count:        u8,
+}
+
+@(private)
+bound_exprs_destroy :: proc(bound: []Bound_Expr, allocator: mem.Allocator) {
+	for &be in bound {
+		if len(be.dict_match) > 0 {
+			delete(be.dict_match, allocator)
+			be.dict_match = nil
+		}
+	}
 }
 
 @(private)
@@ -292,10 +331,11 @@ Granule_Cache :: struct {
 	col_i64:     [][]i64,
 	col_str:     [][]u32,
 	u64_tmp:     []u64,
+	eval_masks:  []u64, // fixed depth-indexed scratch masks (no reallocation during recursion)
 }
 
 @(private)
-granule_cache_init :: proc(r: ^storage.Segment_Reader, allocator: mem.Allocator) -> Granule_Cache {
+granule_cache_init :: proc(r: ^storage.Segment_Reader, max_depth: int, allocator: mem.Allocator) -> Granule_Cache {
 	gr := int(r.header.granule_rows)
 	pc := len(r.col_descs)
 	gc := Granule_Cache {
@@ -304,6 +344,9 @@ granule_cache_init :: proc(r: ^storage.Segment_Reader, allocator: mem.Allocator)
 		col_i64     = make([][]i64, pc, allocator),
 		col_str     = make([][]u32, pc, allocator),
 		u64_tmp     = make([]u64, gr, allocator),
+	}
+	if max_depth > 0 {
+		gc.eval_masks = make([]u64, max_depth*MAX_GRANULE_WORDS, allocator)
 	}
 	return gc
 }
@@ -317,6 +360,13 @@ granule_cache_destroy :: proc(gc: ^Granule_Cache, allocator: mem.Allocator) {
 	for s in gc.col_str { delete(s, allocator) }
 	delete(gc.col_str, allocator)
 	delete(gc.u64_tmp, allocator)
+	delete(gc.eval_masks, allocator)
+}
+
+@(private)
+gc_ensure_eval_mask :: #force_inline proc(gc: ^Granule_Cache, depth, w_n: int) -> []u64 {
+	base := depth * MAX_GRANULE_WORDS
+	return gc.eval_masks[base : base+w_n]
 }
 
 @(private)
@@ -373,7 +423,8 @@ gc_ensure_str :: proc(gc: ^Granule_Cache, r: ^storage.Segment_Reader, col_idx: i
 }
 
 @(private)
-bind_exprs_for_segment :: proc(p: ^Plan_View, r: ^storage.Segment_Reader, bound: []Bound_Expr) {
+bind_exprs_for_segment :: proc(p: ^Plan_View, r: ^storage.Segment_Reader, bound: []Bound_Expr, allocator: mem.Allocator) {
+	bound_exprs_destroy(bound, allocator)
 	for e, idx in p.exprs {
 		be := Bound_Expr{col_idx = -1}
 		op := Plan_Op(e.op)
@@ -385,32 +436,40 @@ bind_exprs_for_segment :: proc(p: ^Plan_View, r: ^storage.Segment_Reader, bound:
 				if ci, ok := storage.segment_find_col(r, key); ok {
 					be.col_idx = ci
 					be.col_type = batch.Attr_Type(r.col_descs[ci].attr_type)
-					if be.col_type == .String && Plan_Val_Type(e.val_type) == .String {
-						target := plan_lit_str(p, u32(e.c))
-						if op == .Eq {
+					if be.col_type == .String && op != .Exists {
+						if op == .Eq && Plan_Val_Type(e.val_type) == .String {
+							target := plan_lit_str(p, u32(e.c))
 							if did, dok := storage.segment_col_str_dict_lookup(r, ci, target); dok {
 								be.str_dict_id = did
 								be.str_dict_hash = storage.hash64_mix(u64(did))
 							} else {
 								be.str_dict_missing = true
 							}
-						} else if op == .Contains && len(target) > 0 {
-							// Segment-level dictionary check: if zero dict entries contain target, skip entire segment!
-							if offsets, dbytes, dok := storage.segment_col_str_dict(r, ci); dok {
-								dcount := len(offsets) - 1
-								if dcount <= 65536 {
-									any_match := false
+						} else if offsets, dbytes, dok := storage.segment_col_str_dict(r, ci); dok {
+							dcount := len(offsets) - 1
+							if dcount > 0 {
+								dm := make([]bool, dcount, allocator)
+								any_match := false
+								if op == .In {
 									for di := 0; di < dcount; di += 1 {
-										sv := string(dbytes[offsets[di]:offsets[di+1]])
-										if strings.contains(sv, target) {
-											any_match = true
-											break
-										}
+										m := match_in_list_str(p, u32(e.c), string(dbytes[offsets[di]:offsets[di+1]]))
+										dm[di] = m
+										if m { any_match = true }
 									}
-									if !any_match {
-										be.str_dict_missing = true
+								} else if Plan_Val_Type(e.val_type) == .String {
+									target := plan_lit_str(p, u32(e.c))
+									for di := 0; di < dcount; di += 1 {
+										m := cmp_str(op, string(dbytes[offsets[di]:offsets[di+1]]), target)
+										dm[di] = m
+										if m { any_match = true }
 									}
 								}
+								be.dict_match = dm
+								if !any_match && op == .Contains {
+									be.str_dict_missing = true
+								}
+							} else if op == .Contains {
+								be.str_dict_missing = true
 							}
 						}
 					}
@@ -439,6 +498,7 @@ bind_exprs_for_segment :: proc(p: ^Plan_View, r: ^storage.Segment_Reader, bound:
 			} else if fk == .Env_Trace && op == .Eq && Plan_Val_Type(e.val_type) == .Trace16 {
 				tid := plan_lit_trace16(p, u32(e.c))
 				words := transmute([2]u64)tid
+				be.trace_is_zero = (words[0] | words[1]) == 0
 				be.trace_hash = storage.hash64_mix(words[0] ~ storage.hash64_mix(words[1] + 0x9e3779b97f4a7c15))
 			}
 		}
@@ -506,7 +566,7 @@ can_prune_granule :: proc(
 			}
 		}
 	case .Env_Trace:
-		if op == .Eq && Plan_Val_Type(e.val_type) == .Trace16 {
+		if op == .Eq && Plan_Val_Type(e.val_type) == .Trace16 && !be.trace_is_zero {
 			if gm.has_traces == 0 {
 				return true
 			}
@@ -741,10 +801,16 @@ eval_kv_expr_on_row :: proc(p: ^Plan_View, e: Plan_Expr, raw_kv: []u8) -> bool {
 		}
 		switch f.value.type {
 		case .String:
+			if Plan_Val_Type(e.val_type) == .Null && (op == .Eq || op == .Neq) {
+				return op == .Neq
+			}
 			if Plan_Val_Type(e.val_type) == .String {
 				return cmp_str(op, f.value.str_val, plan_lit_str(p, u32(e.c)))
 			}
 		case .Int64:
+			if Plan_Val_Type(e.val_type) == .Null && (op == .Eq || op == .Neq) {
+				return op == .Neq
+			}
 			if Plan_Val_Type(e.val_type) == .Int64 {
 				return cmp_i64(op, f.value.int_val, plan_lit_i64(p, u32(e.c)))
 			}
@@ -752,6 +818,9 @@ eval_kv_expr_on_row :: proc(p: ^Plan_View, e: Plan_Expr, raw_kv: []u8) -> bool {
 				return cmp_f64(op, f64(f.value.int_val), plan_lit_f64(p, u32(e.c)))
 			}
 		case .Float64:
+			if Plan_Val_Type(e.val_type) == .Null && (op == .Eq || op == .Neq) {
+				return op == .Neq
+			}
 			if Plan_Val_Type(e.val_type) == .Float64 {
 				return cmp_f64(op, f.value.float_val, plan_lit_f64(p, u32(e.c)))
 			}
@@ -759,7 +828,10 @@ eval_kv_expr_on_row :: proc(p: ^Plan_View, e: Plan_Expr, raw_kv: []u8) -> bool {
 				return cmp_f64(op, f.value.float_val, f64(plan_lit_i64(p, u32(e.c))))
 			}
 		case .Bool:
-			if Plan_Val_Type(e.val_type) == .Bool {
+			if Plan_Val_Type(e.val_type) == .Null && (op == .Eq || op == .Neq) {
+				return op == .Neq
+			}
+			if Plan_Val_Type(e.val_type) == .Bool && (op == .Eq || op == .Neq) {
 				b := plan_lit_bool(p, u32(e.c))
 				return (f.value.bool_val == b) if op == .Eq else (f.value.bool_val != b)
 			}
@@ -771,7 +843,8 @@ eval_kv_expr_on_row :: proc(p: ^Plan_View, e: Plan_Expr, raw_kv: []u8) -> bool {
 	return false
 }
 
-// eval_expr_mask evaluates a KPLN predicate tree over all rows [0, rc) of a granule into out_mask (L1 1 KiB bitset).
+// eval_expr_mask evaluates a KPLN predicate tree over all rows [0, rc) of a granule into out_mask.
+// Uses depth-indexed scratch buffers in Granule_Cache instead of 1 KiB stack arrays per recursive call.
 @(private)
 eval_expr_mask :: proc(
 	p: ^Plan_View,
@@ -781,6 +854,7 @@ eval_expr_mask :: proc(
 	expr_idx: int,
 	out_mask: []u64,
 	allocator: mem.Allocator,
+	depth := 0,
 ) {
 	e := p.exprs[expr_idx]
 	op := Plan_Op(e.op)
@@ -790,32 +864,30 @@ eval_expr_mask :: proc(
 
 	switch op {
 	case .And:
-		eval_expr_mask(p, r, bound, gc, int(u32(e.a)), out_mask, allocator)
+		eval_expr_mask(p, r, bound, gc, int(u32(e.a)), out_mask, allocator, depth)
 		// Short-circuit if left side produced zero matching bits!
 		any := u64(0)
 		for w := 0; w < w_n; w += 1 { any |= out_mask[w] }
 		if any == 0 { return }
 
-		rhs_buf: [MAX_GRANULE_WORDS]u64
-		rhs_mask := rhs_buf[:w_n]
-		eval_expr_mask(p, r, bound, gc, int(u32(e.b)), rhs_mask, allocator)
+		rhs_mask := gc_ensure_eval_mask(gc, depth, w_n)
+		eval_expr_mask(p, r, bound, gc, int(u32(e.b)), rhs_mask, allocator, depth + 1)
 		for w := 0; w < w_n; w += 1 {
 			out_mask[w] &= rhs_mask[w]
 		}
 		return
 
 	case .Or:
-		eval_expr_mask(p, r, bound, gc, int(u32(e.a)), out_mask, allocator)
-		rhs_buf: [MAX_GRANULE_WORDS]u64
-		rhs_mask := rhs_buf[:w_n]
-		eval_expr_mask(p, r, bound, gc, int(u32(e.b)), rhs_mask, allocator)
+		eval_expr_mask(p, r, bound, gc, int(u32(e.a)), out_mask, allocator, depth)
+		rhs_mask := gc_ensure_eval_mask(gc, depth, w_n)
+		eval_expr_mask(p, r, bound, gc, int(u32(e.b)), rhs_mask, allocator, depth + 1)
 		for w := 0; w < w_n; w += 1 {
 			out_mask[w] |= rhs_mask[w]
 		}
 		return
 
 	case .Not:
-		eval_expr_mask(p, r, bound, gc, int(u32(e.a)), out_mask, allocator)
+		eval_expr_mask(p, r, bound, gc, int(u32(e.a)), out_mask, allocator, depth)
 		for w := 0; w < w_n; w += 1 {
 			out_mask[w] = ~out_mask[w]
 		}
@@ -915,7 +987,11 @@ eval_expr_mask :: proc(
 		case .Env_Shard:
 			if op == .Exists { mask_set_all(out_mask, rc); return }
 			shards := r.shard_keys[r0 : r0+rc]
-			if Plan_Val_Type(e.val_type) == .Int64 {
+			if op == .In {
+				for i := 0; i < rc; i += 1 {
+					if match_in_list_i64(p, u32(e.c), i64(shards[i])) { storage.bitset_set(out_mask, i) }
+				}
+			} else if Plan_Val_Type(e.val_type) == .Int64 {
 				v := plan_lit_i64(p, u32(e.c))
 				for i := 0; i < rc; i += 1 {
 					if cmp_i64(op, i64(shards[i]), v) { storage.bitset_set(out_mask, i) }
@@ -940,6 +1016,15 @@ eval_expr_mask :: proc(
 				}
 
 				all_pres := storage.bitset_all_set(pres, r0, rc)
+				if Plan_Val_Type(e.val_type) == .Null && (op == .Eq || op == .Neq) {
+					if op == .Neq {
+						for i := 0; i < rc; i += 1 {
+							if all_pres || storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
+						}
+					}
+					return
+				}
+
 				switch be.col_type {
 				case .String:
 					dict_ids := gc_ensure_str(gc, r, be.col_idx, allocator)
@@ -955,31 +1040,15 @@ eval_expr_mask :: proc(
 								if dict_ids[i] == tid && storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
 							}
 						}
-					} else {
-						// Precompute matching dict IDs once per granule (O(dict_count) instead of O(rc) string compares!).
-						offs, bytes, _ := storage.segment_col_str_dict(r, be.col_idx)
-						dc := len(offs) - 1
-						dict_match := make([]bool, dc, allocator)
-						defer delete(dict_match, allocator)
-
-						if op == .In {
-							for d := 0; d < dc; d += 1 {
-								dict_match[d] = match_in_list_str(p, u32(e.c), storage.segment_col_str_dict_value(offs, bytes, u32(d)))
-							}
-						} else if Plan_Val_Type(e.val_type) == .String {
-							target := plan_lit_str(p, u32(e.c))
-							for d := 0; d < dc; d += 1 {
-								dict_match[d] = cmp_str(op, storage.segment_col_str_dict_value(offs, bytes, u32(d)), target)
-							}
-						}
-
+					} else if len(be.dict_match) > 0 {
+						dm := be.dict_match
 						if all_pres {
 							for i := 0; i < rc; i += 1 {
-								if dict_match[dict_ids[i]] { storage.bitset_set(out_mask, i) }
+								if dm[dict_ids[i]] { storage.bitset_set(out_mask, i) }
 							}
 						} else {
 							for i := 0; i < rc; i += 1 {
-								if dict_match[dict_ids[i]] && storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
+								if dm[dict_ids[i]] && storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
 							}
 						}
 					}
@@ -1026,7 +1095,7 @@ eval_expr_mask :: proc(
 
 				case .Bool:
 					bbits, _ := storage.segment_col_bool_bits(r, be.col_idx)
-					if Plan_Val_Type(e.val_type) == .Bool {
+					if Plan_Val_Type(e.val_type) == .Bool && (op == .Eq || op == .Neq) {
 						want := plan_lit_bool(p, u32(e.c))
 						want_eq := want if op == .Eq else !want
 						for i := 0; i < rc; i += 1 {
@@ -1064,31 +1133,47 @@ eval_expr_on_batch_row :: proc(p: ^Plan_View, b: ^batch.Event_Batch, row: int, e
 	case .Not:
 		return !eval_expr_on_batch_row(p, b, row, int(u32(e.a)))
 	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains, .Exists, .In:
+		vt := Plan_Val_Type(e.val_type)
 		switch Field_Kind(e.field_kind) {
 		case .Env_Ts:
 			if op == .Exists { return true }
-			return match_in_list_i64(p, u32(e.c), b.timestamps_ns[row]) if op == .In else cmp_i64(op, b.timestamps_ns[row], plan_lit_i64(p, u32(e.c)))
+			if op == .In { return match_in_list_i64(p, u32(e.c), b.timestamps_ns[row]) }
+			if vt == .Int64 { return cmp_i64(op, b.timestamps_ns[row], plan_lit_i64(p, u32(e.c))) }
+			return false
 		case .Env_Kind:
 			if op == .Exists { return true }
 			kv := i64(b.kinds[row])
-			return match_in_list_i64(p, u32(e.c), kv) if op == .In else cmp_i64(op, kv, plan_lit_i64(p, u32(e.c)))
+			if op == .In { return match_in_list_i64(p, u32(e.c), kv) }
+			if vt == .Int64 { return cmp_i64(op, kv, plan_lit_i64(p, u32(e.c))) }
+			return false
 		case .Env_Sev:
 			if op == .Exists { return true }
 			sv := i64(b.severities[row])
-			return match_in_list_i64(p, u32(e.c), sv) if op == .In else cmp_i64(op, sv, plan_lit_i64(p, u32(e.c)))
+			if op == .In { return match_in_list_i64(p, u32(e.c), sv) }
+			if vt == .Int64 { return cmp_i64(op, sv, plan_lit_i64(p, u32(e.c))) }
+			return false
 		case .Env_Trace:
 			tid := b.trace_ids[row]
 			if op == .Exists { tw := transmute([2]u64)tid; return (tw[0] | tw[1]) != 0 }
-			target := plan_lit_trace16(p, u32(e.c))
-			return (tid == target) if op == .Eq else (tid != target)
+			if vt == .Trace16 && (op == .Eq || op == .Neq) {
+				target := plan_lit_trace16(p, u32(e.c))
+				return (tid == target) if op == .Eq else (tid != target)
+			}
+			return false
 		case .Env_Span:
 			sid := b.span_ids[row]
 			if op == .Exists { return transmute(u64)sid != 0 }
-			target := plan_lit_span8(p, u32(e.c))
-			return (sid == target) if op == .Eq else (sid != target)
+			if vt == .Span8 && (op == .Eq || op == .Neq) {
+				target := plan_lit_span8(p, u32(e.c))
+				return (sid == target) if op == .Eq else (sid != target)
+			}
+			return false
 		case .Env_Shard:
 			if op == .Exists { return true }
-			return cmp_i64(op, i64(b.shard_keys[row]), plan_lit_i64(p, u32(e.c)))
+			sk := i64(b.shard_keys[row])
+			if op == .In { return match_in_list_i64(p, u32(e.c), sk) }
+			if vt == .Int64 { return cmp_i64(op, sk, plan_lit_i64(p, u32(e.c))) }
+			return false
 		case .Attr:
 			return eval_kv_expr_on_row(p, e, batch.batch_payload(b, u32(row)))
 		}
@@ -1120,6 +1205,7 @@ execute_plan_ex :: proc(
 	wire_out: ^[dynamic]u8,
 	allocator := context.allocator,
 	vbucket_mask := u64(0),
+	has_vbucket_mask := false,
 ) -> (
 	res: Query_Result,
 	ok: bool,
@@ -1156,19 +1242,21 @@ execute_plan_ex :: proc(
 		delete(rows_out)
 	}
 
-	// Reusable scratch for memtable group key formatting.
+	// Reusable scratch for memtable group key formatting (per-group buffers prevent aliasing).
 	grp_parts_buf := make([]string, len(p.groups), allocator)
 	defer delete(grp_parts_buf, allocator)
+	bucket_bufs := make([][32]u8, len(p.groups), allocator)
+	defer delete(bucket_bufs, allocator)
+	sev_bufs := make([][8]u8, len(p.groups), allocator)
+	defer delete(sev_bufs, allocator)
 	comp_key_b := strings.builder_make(0, 128, allocator)
 	defer strings.builder_destroy(&comp_key_b)
-	bucket_str_buf: [32]u8
-	sev_str_buf: [8]u8
 
 	// 1. Execute across all mmap'd .kseg segments in parallel across CPU cores!
-	execute_segments_parallel(&p, s.segments[:], vbucket_mask, &res.stats, &res.matched_rows, &agg_tbl, &rows_out, allocator)
+	execute_segments_parallel(&p, s.segments[:], vbucket_mask, has_vbucket_mask, &res.stats, &res.matched_rows, &agg_tbl, &rows_out, allocator)
 
 	// 2. Fold in hot uncommitted memtable rows!
-	filter_vb := vbucket_mask != 0 && vbucket_mask != max(u64)
+	filter_vb := has_vbucket_mask && vbucket_mask != max(u64)
 	mem_n := int(s.memtable.count)
 	if mem_n > 0 && (!has_time || (s.memtable.max_ts_ns >= t_start && s.memtable.min_ts_ns <= t_end)) {
 		res.stats.memtable_rows_scanned = u64(mem_n)
@@ -1190,16 +1278,15 @@ execute_plan_ex :: proc(
 				raw_kv := batch.batch_payload(&s.memtable, u32(i))
 				strings.builder_reset(&comp_key_b)
 				for gspec, gi in p.groups {
-					if gi > 0 { strings.write_byte(&comp_key_b, 0x1F) }
 					part := ""
 					switch Group_Kind(gspec.kind) {
 					case .Time_Bucket:
 						bns := i64(gspec.bucket_ns)
-						part = fmt.bprintf(bucket_str_buf[:], "%d", (s.memtable.timestamps_ns[i] / bns) * bns)
+						part = fmt.bprintf(bucket_bufs[gi][:], "%d", (s.memtable.timestamps_ns[i] / bns) * bns)
 					case .Env_Kind:
 						part = kind_name(s.memtable.kinds[i])
 					case .Env_Sev:
-						part = fmt.bprintf(sev_str_buf[:], "%d", s.memtable.severities[i])
+						part = fmt.bprintf(sev_bufs[gi][:], "%d", s.memtable.severities[i])
 					case .Attr_Str:
 						gname := plan_pool_str(&p, u32(gspec.key_off), u32(gspec.key_len))
 						it := batch.payload_iter_init(raw_kv)
@@ -1211,7 +1298,7 @@ execute_plan_ex :: proc(
 						}
 					}
 					grp_parts_buf[gi] = part
-					strings.write_string(&comp_key_b, part)
+					length_prefixed_key_write(&comp_key_b, part)
 				}
 
 				gstate := agg_table_get_or_create(&agg_tbl, strings.to_string(comp_key_b), grp_parts_buf)
@@ -1310,17 +1397,20 @@ execute_plan_ex :: proc(
 
 		// Materialize finalized rows.
 		Sort_Agg_Item :: struct {
-			row:      Agg_Result_Row,
-			sort_key: f64,
-			sort_desc:bool,
+			row:       Agg_Result_Row,
+			sort_key:  f64,
+			sort_desc: bool,
 		}
 		sort_col := int(i16(p.header.sort_col_idx))
 		sort_desc := p.header.sort_desc != 0
 
-		items := make([]Sort_Agg_Item, len(agg_tbl.groups), allocator)
-		defer delete(items, allocator)
+		items := make([dynamic]Sort_Agg_Item, 0, len(agg_tbl.groups), allocator)
+		defer delete(items)
 
-		for &gs, gi in agg_tbl.groups {
+		for &gs in agg_tbl.groups {
+			if gs.row_count == 0 {
+				continue
+			}
 			vals := make([]f64, len(p.aggs), allocator)
 			for ag, ai in p.aggs {
 				vals[ai] = agg_slot_finalize(&gs.slots[ai], Agg_Op(ag.op), gs.row_count)
@@ -1330,15 +1420,20 @@ execute_plan_ex :: proc(
 				keys[ki] = clone_str(kp, allocator)
 			}
 			skey := vals[sort_col] if (sort_col >= 0 && sort_col < len(vals)) else 0
-			items[gi] = Sort_Agg_Item {
+			append(&items, Sort_Agg_Item {
 				row       = Agg_Result_Row{group_keys = keys, values = vals, row_count = gs.row_count},
 				sort_key  = skey,
 				sort_desc = sort_desc,
-			}
+			})
 		}
 
 		if sort_col >= 0 {
-			slice.sort_by_cmp(items, proc(a, b: Sort_Agg_Item) -> slice.Ordering {
+			slice.sort_by_cmp(items[:], proc(a, b: Sort_Agg_Item) -> slice.Ordering {
+				a_nan := a.sort_key != a.sort_key
+				b_nan := b.sort_key != b.sort_key
+				if a_nan && b_nan { return .Equal }
+				if a_nan { return .Greater }
+				if b_nan { return .Less }
 				if a.sort_desc {
 					if a.sort_key > b.sort_key { return .Less }
 					if a.sort_key < b.sort_key { return .Greater }
@@ -1470,7 +1565,10 @@ format_kv_attrs :: proc(raw_kv: []u8, allocator: mem.Allocator) -> string {
 		case .Bool:    fmt.sbprintf(&b, "%s=%v", f.key, f.value.bool_val)
 		case .Int64:   fmt.sbprintf(&b, "%s=%d", f.key, f.value.int_val)
 		case .Float64: fmt.sbprintf(&b, "%s=%g", f.key, f.value.float_val)
-		case .String:  fmt.sbprintf(&b, `%s="%s"`, f.key, f.value.str_val)
+		case .String:
+			strings.write_string(&b, f.key)
+			strings.write_byte(&b, '=')
+			write_escaped_quoted_str(&b, f.value.str_val)
 		}
 	}
 	return strings.to_string(b)
@@ -1506,7 +1604,9 @@ format_segment_row_attrs :: proc(
 		case .String:
 			offs, bytes, _ := storage.segment_col_str_dict(r, ci)
 			val := storage.segment_col_str_dict_value(offs, bytes, gc.col_str[ci][li])
-			fmt.sbprintf(&b, `%s="%s"`, name, val)
+			strings.write_string(&b, name)
+			strings.write_byte(&b, '=')
+			write_escaped_quoted_str(&b, val)
 		case .Null:
 		}
 	}
@@ -1522,7 +1622,10 @@ format_segment_row_attrs :: proc(
 			case .Bool:    fmt.sbprintf(&b, "%s=%v", f.key, f.value.bool_val)
 			case .Int64:   fmt.sbprintf(&b, "%s=%d", f.key, f.value.int_val)
 			case .Float64: fmt.sbprintf(&b, "%s=%g", f.key, f.value.float_val)
-			case .String:  fmt.sbprintf(&b, `%s="%s"`, f.key, f.value.str_val)
+			case .String:
+				strings.write_string(&b, f.key)
+				strings.write_byte(&b, '=')
+				write_escaped_quoted_str(&b, f.value.str_val)
 			}
 		}
 	}

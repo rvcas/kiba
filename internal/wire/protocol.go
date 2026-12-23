@@ -10,21 +10,26 @@ import (
 	"io"
 	"math"
 	"net"
+	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rvcas/kiba/pkg/kplan"
 )
 
 const (
-	wireMagic          = "KIBA"
-	wireVersion        = 1
-	frameHeaderSize    = 12
-	walRowHeaderSize   = 48
-	pongPayloadSize    = 56
-	resultHeaderSize   = 56
-	maxFrameBytes      = 128 * 1024 * 1024
-	FlagHasVBucketMask = uint16(1 << 0)
+	wireMagic           = "KIBA"
+	wireVersion         = 1
+	frameHeaderSize     = 12
+	walRowHeaderSize    = 48
+	pongPayloadSize     = 56
+	resultHeaderSize    = 56
+	vbucketDigestSize   = 24
+	maxFrameBytes       = 128 * 1024 * 1024
+	maxIdleConns        = 16
+	FlagHasVBucketMask  = uint16(1 << 0)
+	FlagMoreChunks      = uint16(1 << 1)
 )
 
 type Op uint8
@@ -39,6 +44,7 @@ const (
 	OpVBucketCounts  Op = 0x07
 	OpExportVBuckets Op = 0x08
 	OpPruneVBuckets  Op = 0x09
+	OpVBucketDigests Op = 0x0A
 
 	OpPong              Op = 0x81
 	OpIngestAck         Op = 0x82
@@ -48,8 +54,26 @@ const (
 	OpVBucketCountsAck  Op = 0x86
 	OpExportAck         Op = 0x87
 	OpPruneAck          Op = 0x88
+	OpVBucketDigestsAck Op = 0x89
 	OpError             Op = 0xFF
 )
+
+// ServerError represents an explicit OpError response returned by an Odin shard
+// (e.g. KQL syntax error or invalid KPLN plan), distinct from transport/network failures.
+type ServerError struct {
+	Msg string
+}
+
+func (e *ServerError) Error() string {
+	return "kiba server error: " + e.Msg
+}
+
+// VBucketDigest holds an order-independent anti-entropy summary for one virtual bucket.
+type VBucketDigest struct {
+	RowCount  uint64
+	MaxTSNS   int64
+	XORDigest uint64
+}
 
 // EventKind mirrors Odin's batch.Event_Kind.
 type EventKind uint8
@@ -122,6 +146,9 @@ func (dst *LogSketch) Merge(src *LogSketch) {
 	if src == nil || src.Count == 0 {
 		return
 	}
+	if math.IsNaN(src.MinVal) || math.IsInf(src.MinVal, 0) || math.IsNaN(src.MaxVal) || math.IsInf(src.MaxVal, 0) {
+		return
+	}
 	if dst.Count == 0 {
 		*dst = *src
 		return
@@ -136,7 +163,12 @@ func (dst *LogSketch) Merge(src *LogSketch) {
 		dst.MaxVal = src.MaxVal
 	}
 	for i := 0; i < sketchBuckets; i++ {
-		dst.Buckets[i] += src.Buckets[i]
+		sum := uint64(dst.Buckets[i]) + uint64(src.Buckets[i])
+		if sum > math.MaxUint32 {
+			dst.Buckets[i] = math.MaxUint32
+		} else {
+			dst.Buckets[i] = uint32(sum)
+		}
 	}
 }
 
@@ -150,12 +182,15 @@ func (s *LogSketch) Quantile(q float64) float64 {
 	if q >= 1 {
 		return s.MaxVal
 	}
-	target := uint64(q * float64(s.Count))
+	target := uint64(math.Ceil(q * float64(s.Count)))
 	if target < 1 {
 		target = 1
 	}
 	acc := s.ZeroCount
 	if acc >= target {
+		if s.MaxVal <= 0 && s.MinVal < s.MaxVal {
+			return s.MinVal + q*(s.MaxVal-s.MinVal)
+		}
 		return s.MinVal
 	}
 	const halfStep = uint64(1) << (sketchShift - 1)
@@ -202,13 +237,15 @@ type PartialGroup struct {
 }
 
 type EventRow struct {
-	TimestampNS int64  `json:"timestamp_ns"`
-	ShardKey    uint64 `json:"shard_key"`
-	Kind        uint8  `json:"kind"`
-	Severity    uint8  `json:"severity"`
-	TraceID     string `json:"trace_id,omitempty"`
-	SpanID      string `json:"span_id,omitempty"`
-	Attrs       string `json:"attrs"`
+	TimestampNS    int64  `json:"timestamp_ns"`
+	TimestampNSStr string `json:"timestamp_ns_str,omitempty"`
+	ShardKey       uint64 `json:"shard_key"`
+	ShardKeyStr    string `json:"shard_key_str,omitempty"`
+	Kind           uint8  `json:"kind"`
+	Severity       uint8  `json:"severity"`
+	TraceID        string `json:"trace_id,omitempty"`
+	SpanID         string `json:"span_id,omitempty"`
+	Attrs          string `json:"attrs"`
 }
 
 // PartialResult holds lossless mergeable query partials returned by a single Odin shard.
@@ -236,6 +273,9 @@ func EncodeKV(dst []byte, attrs map[string]any) []byte {
 
 	var tmp8 [8]byte
 	for k, raw := range attrs {
+		if fieldCount == math.MaxUint16 {
+			break
+		}
 		if len(k) > math.MaxUint16 {
 			continue
 		}
@@ -320,12 +360,13 @@ func EncodeIngestBatch(events []IngestEvent) []byte {
 	return buf
 }
 
-// ShardClient maintains a persistent TCP connection to one Odin kiba-engine shard node.
+// ShardClient manages a bounded idle TCP connection pool to one Odin kiba-engine shard node.
 type ShardClient struct {
 	addr    string
 	timeout time.Duration
 	mu      sync.Mutex
-	conn    net.Conn
+	idle    []net.Conn
+	closed  bool
 }
 
 func NewShardClient(addr string, timeout time.Duration) *ShardClient {
@@ -339,72 +380,128 @@ func (c *ShardClient) Addr() string { return c.addr }
 
 func (c *ShardClient) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn != nil {
-		err := c.conn.Close()
-		c.conn = nil
-		return err
+	c.closed = true
+	conns := c.idle
+	c.idle = nil
+	c.mu.Unlock()
+	var firstErr error
+	for _, conn := range conns {
+		if err := conn.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }
 
-func (c *ShardClient) ensureConn() (net.Conn, error) {
-	if c.conn != nil {
-		return c.conn, nil
+func (c *ShardClient) acquireConn(dialTimeout time.Duration) (net.Conn, bool, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, false, errors.New("shard client closed")
 	}
-	conn, err := net.DialTimeout("tcp", c.addr, c.timeout)
+	if n := len(c.idle); n > 0 {
+		conn := c.idle[n-1]
+		c.idle = c.idle[:n-1]
+		c.mu.Unlock()
+		return conn, true, nil
+	}
+	c.mu.Unlock()
+
+	if dialTimeout <= 0 {
+		dialTimeout = c.timeout
+	}
+	conn, err := net.DialTimeout("tcp", c.addr, dialTimeout)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	c.conn = conn
-	return conn, nil
+	return conn, false, nil
+}
+
+func (c *ShardClient) releaseConn(conn net.Conn) {
+	c.mu.Lock()
+	if c.closed || len(c.idle) >= maxIdleConns {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	c.idle = append(c.idle, conn)
+	c.mu.Unlock()
+}
+
+func isIdempotentOp(op Op) bool {
+	switch op {
+	case OpPing, OpQueryPlan, OpQueryDSL, OpVBucketCounts, OpVBucketDigests, OpExportVBuckets, OpFlush, OpCompact:
+		return true
+	default:
+		// Never retry OpIngestBatch or OpPruneVBuckets after writing.
+		return false
+	}
+}
+
+func isConnResetOrEOF(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 func (c *ShardClient) roundTrip(op Op, body []byte) (Op, []byte, error) {
-	return c.roundTripFlags(op, 0, body)
+	respOp, _, respBody, err := c.roundTripFull(op, 0, body, c.timeout)
+	return respOp, respBody, err
 }
 
 func (c *ShardClient) roundTripFlags(op Op, flags uint16, body []byte) (Op, []byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	respOp, _, respBody, err := c.roundTripFull(op, flags, body, c.timeout)
+	return respOp, respBody, err
+}
 
-	for attempt := 0; attempt < 2; attempt++ {
-		conn, err := c.ensureConn()
+func (c *ShardClient) roundTripFull(op Op, flags uint16, body []byte, timeout time.Duration) (Op, uint16, []byte, error) {
+	if timeout <= 0 {
+		timeout = c.timeout
+	}
+	maxAttempts := 1
+	if isIdempotentOp(op) {
+		maxAttempts = 2
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		conn, reused, err := c.acquireConn(timeout)
 		if err != nil {
-			return 0, nil, err
+			return 0, 0, nil, err
 		}
-		_ = conn.SetDeadline(time.Now().Add(c.timeout))
+		_ = conn.SetDeadline(time.Now().Add(timeout))
 
 		if err := writeFrame(conn, op, flags, body); err != nil {
-			_ = c.conn.Close()
-			c.conn = nil
-			if attempt == 0 {
+			_ = conn.Close()
+			if attempt+1 < maxAttempts && (reused || isConnResetOrEOF(err)) {
 				continue
 			}
-			return 0, nil, err
+			return 0, 0, nil, err
 		}
 
-		respOp, respBody, err := readFrame(conn)
+		respOp, respFlags, respBody, err := readFrame(conn)
 		if err != nil {
-			_ = c.conn.Close()
-			c.conn = nil
-			if attempt == 0 && errors.Is(err, io.EOF) {
+			_ = conn.Close()
+			if attempt+1 < maxAttempts && isConnResetOrEOF(err) {
 				continue
 			}
-			return 0, nil, err
+			return 0, 0, nil, err
 		}
+
+		c.releaseConn(conn)
 		if respOp == OpError {
-			return respOp, nil, errors.New(decodeErrorMsg(respBody))
+			return respOp, respFlags, nil, &ServerError{Msg: decodeErrorMsg(respBody)}
 		}
-		return respOp, respBody, nil
+		return respOp, respFlags, respBody, nil
 	}
-	return 0, nil, errors.New("kiba wire roundtrip failed")
+	return 0, 0, nil, errors.New("kiba wire roundtrip failed")
 }
 
 func writeFrame(w io.Writer, op Op, flags uint16, body []byte) error {
+	if len(body) > maxFrameBytes {
+		return fmt.Errorf("frame length %d exceeds max %d", len(body), maxFrameBytes)
+	}
 	var hdr [frameHeaderSize]byte
 	copy(hdr[0:4], wireMagic)
 	hdr[4] = wireVersion
@@ -422,27 +519,28 @@ func writeFrame(w io.Writer, op Op, flags uint16, body []byte) error {
 	return nil
 }
 
-func readFrame(r io.Reader) (Op, []byte, error) {
+func readFrame(r io.Reader) (Op, uint16, []byte, error) {
 	var hdr [frameHeaderSize]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	if string(hdr[0:4]) != wireMagic || hdr[4] != wireVersion {
-		return 0, nil, fmt.Errorf("invalid KIBA wire header: %q v%d", string(hdr[0:4]), hdr[4])
+		return 0, 0, nil, fmt.Errorf("invalid KIBA wire header: %q v%d", string(hdr[0:4]), hdr[4])
 	}
 	op := Op(hdr[5])
+	flags := binary.LittleEndian.Uint16(hdr[6:8])
 	length := binary.LittleEndian.Uint32(hdr[8:12])
 	if length > maxFrameBytes {
-		return 0, nil, fmt.Errorf("frame length %d exceeds limit", length)
+		return 0, 0, nil, fmt.Errorf("frame length %d exceeds limit", length)
 	}
 	if length == 0 {
-		return op, nil, nil
+		return op, flags, nil, nil
 	}
 	body := make([]byte, length)
 	if _, err := io.ReadFull(r, body); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
-	return op, body, nil
+	return op, flags, body, nil
 }
 
 func decodeErrorMsg(body []byte) string {
@@ -450,14 +548,18 @@ func decodeErrorMsg(body []byte) string {
 		return "unknown shard error"
 	}
 	n := int(binary.LittleEndian.Uint32(body[0:4]))
-	if 4+n > len(body) {
+	if n < 0 || 4+n > len(body) {
 		return "truncated shard error"
 	}
 	return string(body[4 : 4+n])
 }
 
 func (c *ShardClient) Ping() (ShardHealth, error) {
-	op, body, err := c.roundTrip(OpPing, nil)
+	return c.PingWithTimeout(c.timeout)
+}
+
+func (c *ShardClient) PingWithTimeout(timeout time.Duration) (ShardHealth, error) {
+	op, _, body, err := c.roundTripFull(OpPing, 0, nil, timeout)
 	if err != nil {
 		return ShardHealth{Addr: c.addr, Healthy: false, Error: err.Error()}, err
 	}
@@ -594,6 +696,27 @@ func (c *ShardClient) VBucketCounts() ([64]uint64, error) {
 	return counts, nil
 }
 
+// VBucketDigests returns order-independent per-vbucket [0..64) anti-entropy digests from this shard.
+func (c *ShardClient) VBucketDigests() ([64]VBucketDigest, error) {
+	var digests [64]VBucketDigest
+	op, body, err := c.roundTrip(OpVBucketDigests, nil)
+	if err != nil {
+		return digests, err
+	}
+	if op != OpVBucketDigestsAck || len(body) < 64*vbucketDigestSize {
+		return digests, errors.New("malformed VBUCKET_DIGESTS_ACK")
+	}
+	for i := 0; i < 64; i++ {
+		off := i * vbucketDigestSize
+		digests[i] = VBucketDigest{
+			RowCount:  binary.LittleEndian.Uint64(body[off : off+8]),
+			MaxTSNS:   int64(binary.LittleEndian.Uint64(body[off+8 : off+16])),
+			XORDigest: binary.LittleEndian.Uint64(body[off+16 : off+24]),
+		}
+	}
+	return digests, nil
+}
+
 // ExportVBuckets fetches all rows matching exportMask encoded in raw INGEST_BATCH format.
 func (c *ShardClient) ExportVBuckets(exportMask uint64) ([]byte, error) {
 	var req [8]byte
@@ -606,6 +729,24 @@ func (c *ShardClient) ExportVBuckets(exportMask uint64) ([]byte, error) {
 		return nil, errors.New("malformed EXPORT_ACK")
 	}
 	return body, nil
+}
+
+// ExportVBucketsChunk fetches one paginated chunk of rows matching exportMask starting at skipRows.
+func (c *ShardClient) ExportVBucketsChunk(exportMask, skipRows uint64, maxBytes, maxRows uint32) ([]byte, bool, error) {
+	var req [24]byte
+	binary.LittleEndian.PutUint64(req[0:8], exportMask)
+	binary.LittleEndian.PutUint64(req[8:16], skipRows)
+	binary.LittleEndian.PutUint32(req[16:20], maxBytes)
+	binary.LittleEndian.PutUint32(req[20:24], maxRows)
+	op, flags, body, err := c.roundTripFull(OpExportVBuckets, 0, req[:], c.timeout)
+	if err != nil {
+		return nil, false, err
+	}
+	if op != OpExportAck || len(body) < 4 {
+		return nil, false, errors.New("malformed EXPORT_ACK")
+	}
+	hasMore := (flags & FlagMoreChunks) != 0
+	return body, hasMore, nil
 }
 
 // PruneVBuckets atomically drops all rows outside keepMask from this shard.
@@ -627,8 +768,10 @@ type byteReader struct {
 	pos int
 }
 
+func (r *byteReader) remaining() int { return len(r.b) - r.pos }
+
 func (r *byteReader) need(n int) error {
-	if r.pos+n > len(r.b) {
+	if n < 0 || n > len(r.b)-r.pos {
 		return io.ErrUnexpectedEOF
 	}
 	return nil
@@ -698,8 +841,12 @@ func DecodePartialResult(data []byte) (*PartialResult, error) {
 	if len(data) < resultHeaderSize {
 		return nil, io.ErrUnexpectedEOF
 	}
+	mode := kplan.ResultMode(data[0])
+	if mode > kplan.ResultRows {
+		return nil, fmt.Errorf("invalid result mode %d", mode)
+	}
 	pr := &PartialResult{
-		Mode:        kplan.ResultMode(data[0]),
+		Mode:        mode,
 		SortDesc:    data[3] != 0,
 		SortColIdx:  int16(binary.LittleEndian.Uint16(data[4:6])),
 		Limit:       binary.LittleEndian.Uint32(data[8:12]),
@@ -717,7 +864,11 @@ func DecodePartialResult(data []byte) (*PartialResult, error) {
 
 	groupCount := int(data[1])
 	aggCount := int(data[2])
-	rowCount := int(binary.LittleEndian.Uint32(data[12:16]))
+	rowCountU32 := binary.LittleEndian.Uint32(data[12:16])
+	if uint64(rowCountU32) > uint64(len(data)-resultHeaderSize) {
+		return nil, fmt.Errorf("row count %d exceeds payload bounds", rowCountU32)
+	}
+	rowCount := int(rowCountU32)
 
 	r := &byteReader{b: data, pos: resultHeaderSize}
 
@@ -740,6 +891,9 @@ func DecodePartialResult(data []byte) (*PartialResult, error) {
 			if err != nil {
 				return nil, err
 			}
+			if kplan.AggOp(opByte) > kplan.AggRate {
+				return nil, fmt.Errorf("invalid agg op %d", opByte)
+			}
 			alias, err := r.str16()
 			if err != nil {
 				return nil, err
@@ -747,6 +901,10 @@ func DecodePartialResult(data []byte) (*PartialResult, error) {
 			pr.AggHeaders[i] = AggHeader{Op: kplan.AggOp(opByte), Alias: alias}
 		}
 
+		// Each group row carries at least 8 bytes (row_count).
+		if uint64(rowCount)*8 > uint64(r.remaining()) {
+			return nil, io.ErrUnexpectedEOF
+		}
 		pr.Groups = make([]PartialGroup, rowCount)
 		for g := 0; g < rowCount; g++ {
 			rc, err := r.u64()
@@ -814,6 +972,9 @@ func DecodePartialResult(data []byte) (*PartialResult, error) {
 		return pr, nil
 
 	case kplan.ResultRows:
+		if uint64(rowCount)*walRowHeaderSize > uint64(r.remaining()) {
+			return nil, io.ErrUnexpectedEOF
+		}
 		pr.Rows = make([]EventRow, rowCount)
 		for i := 0; i < rowCount; i++ {
 			hdr, err := r.bytes(walRowHeaderSize)
@@ -824,7 +985,11 @@ func DecodePartialResult(data []byte) (*PartialResult, error) {
 			sk := binary.LittleEndian.Uint64(hdr[8:16])
 			kind := hdr[16]
 			sev := hdr[17]
-			alen := int(binary.LittleEndian.Uint32(hdr[20:24]))
+			alenU32 := binary.LittleEndian.Uint32(hdr[20:24])
+			if uint64(alenU32) > uint64(r.remaining()) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			alen := int(alenU32)
 			tidBytes := hdr[24:40]
 			sidBytes := hdr[40:48]
 			attrsBytes, err := r.bytes(alen)
@@ -832,13 +997,15 @@ func DecodePartialResult(data []byte) (*PartialResult, error) {
 				return nil, err
 			}
 			pr.Rows[i] = EventRow{
-				TimestampNS: ts,
-				ShardKey:    sk,
-				Kind:        kind,
-				Severity:    sev,
-				TraceID:     hexIfNonZero(tidBytes),
-				SpanID:      hexIfNonZero(sidBytes),
-				Attrs:       string(attrsBytes),
+				TimestampNS:    ts,
+				TimestampNSStr: strconv.FormatInt(ts, 10),
+				ShardKey:       sk,
+				ShardKeyStr:    strconv.FormatUint(sk, 10),
+				Kind:           kind,
+				Severity:       sev,
+				TraceID:        hexIfNonZero(tidBytes),
+				SpanID:         hexIfNonZero(sidBytes),
+				Attrs:          string(attrsBytes),
 			}
 		}
 		return pr, nil
@@ -869,6 +1036,9 @@ func decodeSparseSketch(r *byteReader) (*LogSketch, error) {
 	if err != nil {
 		return nil, err
 	}
+	if int(nz)*6 > r.remaining() {
+		return nil, io.ErrUnexpectedEOF
+	}
 	for i := 0; i < int(nz); i++ {
 		bidx, err := r.u16()
 		if err != nil {
@@ -878,9 +1048,10 @@ func decodeSparseSketch(r *byteReader) (*LogSketch, error) {
 		if err != nil {
 			return nil, err
 		}
-		if int(bidx) < sketchBuckets {
-			sk.Buckets[bidx] = bcnt
+		if int(bidx) >= sketchBuckets {
+			return nil, fmt.Errorf("invalid sketch bucket index %d", bidx)
 		}
+		sk.Buckets[bidx] = bcnt
 	}
 	return sk, nil
 }

@@ -1,9 +1,12 @@
 package kql
 
+MAX_EXPR_DEPTH :: 64
+
 @(private)
 Parser :: struct {
-	ast: ^Ast,
-	cur: u32,
+	ast:        ^Ast,
+	cur:        u32,
+	expr_depth: int,
 }
 
 @(private)
@@ -385,6 +388,13 @@ parse_and_expr :: proc(p: ^Parser) -> Node_Idx {
 
 @(private)
 parse_unary_expr :: proc(p: ^Parser) -> Node_Idx {
+	if p.expr_depth >= MAX_EXPR_DEPTH {
+		p_error(p, "expression nesting depth exceeds limit")
+		return NODE_NONE
+	}
+	p.expr_depth += 1
+	defer p.expr_depth -= 1
+
 	if p_tag(p) == .Bang {
 		_ = p_advance(p)
 		inner := parse_unary_expr(p)

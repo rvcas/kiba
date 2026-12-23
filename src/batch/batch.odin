@@ -92,6 +92,9 @@ batch_append :: proc(b: ^Event_Batch, env: Event_Envelope, payload: []u8) -> boo
 	if b.count >= b.capacity {
 		return false
 	}
+	if u64(len(payload)) > u64(max(u32)) || u64(len(b.payload_arena))+u64(len(payload)) > u64(max(u32)) {
+		return false
+	}
 
 	idx := int(b.count)
 	b.timestamps_ns[idx] = env.timestamp_ns

@@ -1,5 +1,5 @@
 @import 'tailwindcss';
-@import 'uplot/dist/uPlot.min.css';
+@import 'uplot/dist/uPlot.min.css' layer(base);
 @import '@fontsource-variable/geist';
 @import '@fontsource-variable/geist-mono';
 @import './tokens.css';
@@ -14,18 +14,20 @@
 
 @source '../';
 
-body {
-    background: var(--color-canvas);
-    color: var(--color-ink);
-    font-family: var(--font-sans);
-    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
-    -webkit-font-smoothing: antialiased;
-}
+@layer base {
+    body {
+        background: var(--color-canvas);
+        color: var(--color-ink);
+        font-family: var(--font-sans);
+        font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+        -webkit-font-smoothing: antialiased;
+    }
 
-code,
-pre,
-kbd,
-[data-mono] {
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
+    code,
+    pre,
+    kbd,
+    [data-mono] {
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+    }
 }

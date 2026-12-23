@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -111,7 +112,16 @@ func (r *protoReader) skip(wt uint8) error {
 // Shared OTLP Protobuf message decoders (AnyValue, KeyValue, Resource, Scope)
 // ---------------------------------------------------------------------------
 
+const maxAnyValueDepth = 16
+
 func decodeAnyValueProto(b []byte) (any, bool, error) {
+	return decodeAnyValueProtoDepth(b, 0)
+}
+
+func decodeAnyValueProtoDepth(b []byte, depth int) (any, bool, error) {
+	if depth >= maxAnyValueDepth {
+		return nil, false, errors.New("otlp any_value nesting depth exceeded")
+	}
 	r := protoReader{b: b}
 	var val any
 	var ok bool
@@ -145,6 +155,72 @@ func decodeAnyValueProto(b []byte) (any, bool, error) {
 				return nil, false, err
 			}
 			val, ok = math.Float64frombits(v), true
+		case fnum == 5 && wt == wtBytes: // array_value
+			raw, err := r.readBytes()
+			if err != nil {
+				return nil, false, err
+			}
+			ar := protoReader{b: raw}
+			items := make([]any, 0, 4)
+			for !ar.eof() {
+				af, awt, aerr := ar.readTag()
+				if aerr != nil {
+					return nil, false, aerr
+				}
+				if af == 1 && awt == wtBytes {
+					elemBytes, aerr := ar.readBytes()
+					if aerr != nil {
+						return nil, false, aerr
+					}
+					ev, eok, aerr := decodeAnyValueProtoDepth(elemBytes, depth+1)
+					if aerr != nil {
+						return nil, false, aerr
+					}
+					if eok {
+						items = append(items, ev)
+					}
+				} else if aerr := ar.skip(awt); aerr != nil {
+					return nil, false, aerr
+				}
+			}
+			enc, merr := json.Marshal(items)
+			if merr != nil {
+				return nil, false, merr
+			}
+			val, ok = string(enc), true
+		case fnum == 6 && wt == wtBytes: // kvlist_value
+			raw, err := r.readBytes()
+			if err != nil {
+				return nil, false, err
+			}
+			kr := protoReader{b: raw}
+			m := make(map[string]any, 4)
+			for !kr.eof() {
+				kf, kwt, kerr := kr.readTag()
+				if kerr != nil {
+					return nil, false, kerr
+				}
+				if kf == 1 && kwt == wtBytes {
+					kvBytes, kerr := kr.readBytes()
+					if kerr != nil {
+						return nil, false, kerr
+					}
+					k, v, kok, kerr := decodeKeyValueProtoDepth(kvBytes, depth+1)
+					if kerr != nil {
+						return nil, false, kerr
+					}
+					if kok {
+						m[k] = v
+					}
+				} else if kerr := kr.skip(kwt); kerr != nil {
+					return nil, false, kerr
+				}
+			}
+			enc, merr := json.Marshal(m)
+			if merr != nil {
+				return nil, false, merr
+			}
+			val, ok = string(enc), true
 		case fnum == 7 && wt == wtBytes: // bytes_value
 			raw, err := r.readBytes()
 			if err != nil {
@@ -161,6 +237,10 @@ func decodeAnyValueProto(b []byte) (any, bool, error) {
 }
 
 func decodeKeyValueProto(b []byte) (string, any, bool, error) {
+	return decodeKeyValueProtoDepth(b, 0)
+}
+
+func decodeKeyValueProtoDepth(b []byte, depth int) (string, any, bool, error) {
 	r := protoReader{b: b}
 	var key string
 	var val any
@@ -182,7 +262,7 @@ func decodeKeyValueProto(b []byte) (string, any, bool, error) {
 			if err != nil {
 				return "", nil, false, err
 			}
-			v, ok, err := decodeAnyValueProto(raw)
+			v, ok, err := decodeAnyValueProtoDepth(raw, depth)
 			if err != nil {
 				return "", nil, false, err
 			}
@@ -377,6 +457,8 @@ func decodeLogRecordProto(b []byte, resAttrs map[string]any, service, scopeName 
 	var timeNS, obsNS int64
 	var sevNum int
 	var sevText string
+	var bodyVal any
+	var hasBody bool
 	var traceID [16]byte
 	var spanID [8]byte
 
@@ -414,7 +496,7 @@ func decodeLogRecordProto(b []byte, resAttrs map[string]any, service, scopeName 
 				return wire.IngestEvent{}, err
 			}
 			if ok {
-				attrs["body"] = v
+				bodyVal, hasBody = v, true
 			}
 		case fnum == 6 && wt == wtBytes: // attributes
 			raw, err := r.readBytes()
@@ -457,10 +539,11 @@ func decodeLogRecordProto(b []byte, resAttrs map[string]any, service, scopeName 
 		}
 	}
 
+	if hasBody {
+		attrs["body"] = bodyVal
+	}
 	if service != "" {
-		if _, exists := attrs["service"]; !exists {
-			attrs["service"] = service
-		}
+		attrs["service"] = service
 	}
 	ts := timeNS
 	if ts == 0 {
@@ -607,6 +690,9 @@ func decodeSpanProto(b []byte, resAttrs map[string]any, service, scopeName strin
 
 	var traceID [16]byte
 	var spanID [8]byte
+	var parentSpanID string
+	var spanName string
+	var spanKind string
 	var startNS, endNS int64
 	var statusCode int
 	var statusMsg string
@@ -639,7 +725,7 @@ func decodeSpanProto(b []byte, resAttrs map[string]any, service, scopeName strin
 				return wire.IngestEvent{}, err
 			}
 			if len(raw) > 0 {
-				attrs["parent_span_id"] = hex.EncodeToString(raw)
+				parentSpanID = hex.EncodeToString(raw)
 			}
 		case fnum == 5 && wt == wtBytes: // name
 			raw, err := r.readBytes()
@@ -647,7 +733,7 @@ func decodeSpanProto(b []byte, resAttrs map[string]any, service, scopeName strin
 				return wire.IngestEvent{}, err
 			}
 			if len(raw) > 0 {
-				attrs["span.name"] = string(raw)
+				spanName = string(raw)
 			}
 		case fnum == 6 && wt == wtVarint: // kind
 			v, err := r.readVarint()
@@ -655,7 +741,7 @@ func decodeSpanProto(b []byte, resAttrs map[string]any, service, scopeName strin
 				return wire.IngestEvent{}, err
 			}
 			if ks := spanKindName(flexEnum{Num: int(v)}); ks != "" {
-				attrs["span.kind"] = ks
+				spanKind = ks
 			}
 		case fnum == 7 && wt == wtFixed64: // start_time_unix_nano
 			v, err := r.readFixed64()
@@ -719,9 +805,16 @@ func decodeSpanProto(b []byte, resAttrs map[string]any, service, scopeName strin
 	}
 
 	if service != "" {
-		if _, exists := attrs["service"]; !exists {
-			attrs["service"] = service
-		}
+		attrs["service"] = service
+	}
+	if parentSpanID != "" {
+		attrs["parent_span_id"] = parentSpanID
+	}
+	if spanName != "" {
+		attrs["span.name"] = spanName
+	}
+	if spanKind != "" {
+		attrs["span.kind"] = spanKind
 	}
 	ts := startNS
 	if ts == 0 {
@@ -960,17 +1053,9 @@ func decodeMetricProto(b []byte, resAttrs map[string]any, service, scopeName str
 	return nil
 }
 
-func newMetricAttrs(resAttrs map[string]any, service, scopeName, name, unit, mtype string) map[string]any {
-	attrs := cloneMap(resAttrs, 10)
-	if scopeName != "" {
-		if _, exists := attrs["scope.name"]; !exists {
-			attrs["scope.name"] = scopeName
-		}
-	}
+func applyMetricCanonicalAttrs(attrs map[string]any, service, name, unit, mtype string) {
 	if service != "" {
-		if _, exists := attrs["service"]; !exists {
-			attrs["service"] = service
-		}
+		attrs["service"] = service
 	}
 	if name != "" {
 		attrs["metric.name"] = name
@@ -981,6 +1066,16 @@ func newMetricAttrs(resAttrs map[string]any, service, scopeName, name, unit, mty
 	if mtype != "" {
 		attrs["metric.type"] = mtype
 	}
+}
+
+func newMetricAttrs(resAttrs map[string]any, service, scopeName, name, unit, mtype string) map[string]any {
+	attrs := cloneMap(resAttrs, 10)
+	if scopeName != "" {
+		if _, exists := attrs["scope.name"]; !exists {
+			attrs["scope.name"] = scopeName
+		}
+	}
+	applyMetricCanonicalAttrs(attrs, service, name, unit, mtype)
 	return attrs
 }
 
@@ -988,6 +1083,8 @@ func decodeNumberDataPointProto(b []byte, resAttrs map[string]any, service, scop
 	r := protoReader{b: b}
 	attrs := newMetricAttrs(resAttrs, service, scopeName, name, unit, mtype)
 	var startNS, timeNS int64
+	var val any
+	var hasVal bool
 
 	for !r.eof() {
 		fnum, wt, err := r.readTag()
@@ -1012,13 +1109,13 @@ func decodeNumberDataPointProto(b []byte, resAttrs map[string]any, service, scop
 			if err != nil {
 				return wire.IngestEvent{}, err
 			}
-			attrs["value"] = math.Float64frombits(v)
+			val, hasVal = math.Float64frombits(v), true
 		case fnum == 6 && wt == wtFixed64: // as_int (sfixed64)
 			v, err := r.readFixed64()
 			if err != nil {
 				return wire.IngestEvent{}, err
 			}
-			attrs["value"] = int64(v)
+			val, hasVal = int64(v), true
 		case fnum == 7 && wt == wtBytes: // attributes
 			raw, err := r.readBytes()
 			if err != nil {
@@ -1038,6 +1135,10 @@ func decodeNumberDataPointProto(b []byte, resAttrs map[string]any, service, scop
 		}
 	}
 
+	applyMetricCanonicalAttrs(attrs, service, name, unit, mtype)
+	if hasVal {
+		attrs["value"] = val
+	}
 	ts := timeNS
 	if ts == 0 {
 		ts = startNS
@@ -1060,8 +1161,8 @@ func decodeHistogramDataPointProto(b []byte, resAttrs map[string]any, service, s
 	attrs := newMetricAttrs(resAttrs, service, scopeName, name, unit, "histogram")
 	var startNS, timeNS int64
 	var count uint64
-	var sum float64
-	var hasSum bool
+	var sum, minVal, maxVal float64
+	var hasSum, hasMin, hasMax bool
 
 	for !r.eof() {
 		fnum, wt, err := r.readTag()
@@ -1087,7 +1188,6 @@ func decodeHistogramDataPointProto(b []byte, resAttrs map[string]any, service, s
 				return wire.IngestEvent{}, err
 			}
 			count = v
-			attrs["count"] = int64(v)
 		case fnum == 5 && wt == wtFixed64: // sum
 			v, err := r.readFixed64()
 			if err != nil {
@@ -1095,7 +1195,6 @@ func decodeHistogramDataPointProto(b []byte, resAttrs map[string]any, service, s
 			}
 			sum = math.Float64frombits(v)
 			hasSum = true
-			attrs["sum"] = sum
 		case fnum == 9 && wt == wtBytes: // attributes
 			raw, err := r.readBytes()
 			if err != nil {
@@ -1113,13 +1212,15 @@ func decodeHistogramDataPointProto(b []byte, resAttrs map[string]any, service, s
 			if err != nil {
 				return wire.IngestEvent{}, err
 			}
-			attrs["min"] = math.Float64frombits(v)
+			minVal = math.Float64frombits(v)
+			hasMin = true
 		case fnum == 12 && wt == wtFixed64: // max
 			v, err := r.readFixed64()
 			if err != nil {
 				return wire.IngestEvent{}, err
 			}
-			attrs["max"] = math.Float64frombits(v)
+			maxVal = math.Float64frombits(v)
+			hasMax = true
 		default:
 			if err := r.skip(wt); err != nil {
 				return wire.IngestEvent{}, err
@@ -1127,6 +1228,15 @@ func decodeHistogramDataPointProto(b []byte, resAttrs map[string]any, service, s
 		}
 	}
 
+	applyMetricCanonicalAttrs(attrs, service, name, unit, "histogram")
+	attrs["count"] = int64(count)
+	attrs["sum"] = sum
+	if hasMin {
+		attrs["min"] = minVal
+	}
+	if hasMax {
+		attrs["max"] = maxVal
+	}
 	if hasSum && count > 0 {
 		attrs["value"] = sum / float64(count)
 	} else if hasSum {
@@ -1181,7 +1291,6 @@ func decodeSummaryDataPointProto(b []byte, resAttrs map[string]any, service, sco
 				return wire.IngestEvent{}, err
 			}
 			count = v
-			attrs["count"] = int64(v)
 		case fnum == 5 && wt == wtFixed64:
 			v, err := r.readFixed64()
 			if err != nil {
@@ -1189,7 +1298,6 @@ func decodeSummaryDataPointProto(b []byte, resAttrs map[string]any, service, sco
 			}
 			sum = math.Float64frombits(v)
 			hasSum = true
-			attrs["sum"] = sum
 		case fnum == 7 && wt == wtBytes:
 			raw, err := r.readBytes()
 			if err != nil {
@@ -1209,6 +1317,9 @@ func decodeSummaryDataPointProto(b []byte, resAttrs map[string]any, service, sco
 		}
 	}
 
+	applyMetricCanonicalAttrs(attrs, service, name, unit, "summary")
+	attrs["count"] = int64(count)
+	attrs["sum"] = sum
 	if hasSum && count > 0 {
 		attrs["value"] = sum / float64(count)
 	} else if hasSum {

@@ -24,23 +24,25 @@ kiba/
 │   ├── batch/       # SoA Event_Batch & zero-alloc binary KV payload codec
 │   ├── storage/     # .kseg v1 format, SIMD-BP256 codecs, trace/trigram SBBF blooms, dynamic shredder & reader
 │   ├── query/       # Low-level granule-pruning scanner & dict-indexed group-by
-│   ├── shard/       # Durable WAL, hot SoA memtable, POSIX mmap segments, L0->L1 compaction & O(1) TTL
+│   ├── shard/       # Durable MANIFEST + WAL, hot SoA memtable, POSIX mmap segments, L0->L1 compaction & O(1) TTL
 │   ├── kql/         # Zig-style #soa lexer/AST, KPLN v1 binary IR, IEEE-754 log sketch & parallel executor
 │   ├── server/      # RW_Mutex KIBA v1 TCP shard server with auto-flush/compaction/TTL & graceful SIGTERM
 │   └── bench/       # 1M-row .kseg, on-disk shard & KQL/KPLN benchmark harness
-├── cmd/             # Go service entrypoints (`kiba-gateway` HTTP/OTLP edge + Prometheus `/metrics`)
+├── cmd/             # Go service entrypoints (`kiba-gateway` HTTP/OTLP edge + embedded Web UI + Prometheus `/metrics`)
+├── ui/              # Vite+ (`vp`) + pnpm + React 19 + Base UI + uPlot + CodeMirror 6 observability UI -> `internal/ui/dist`
 ├── internal/
 │   ├── shard/       # Deterministic 64-vbucket RF=N placement ring (Jump Consistent Hash)
 │   ├── wire/        # KIBA v1 binary TCP client, KV encoder & sparse LogSketch merger
 │   ├── otlp/        # Zero-dependency OpenTelemetry OTLP/HTTP Protobuf & JSON (`/v1/logs`, `/v1/traces`, `/v1/metrics`)
 │   ├── metrics/     # Zero-dependency atomic counters & Prometheus text exposition (`GET /metrics`)
-│   └── cluster/     # Distributed RF=N ingest, failover quorum reads & online vbucket rebalancing
+│   ├── ui/          # `//go:embed all:dist` SPA handler with strict 404s for `/v1/*` and missing assets
+│   └── cluster/     # Distributed RF=N ingest, failover quorum reads, online rebalancing & drain
 ├── pkg/
 │   └── kplan/       # Zero-dependency Go SDK builder for canonical KPLN v1 binary plans
 ├── deploy/
 │   ├── docker/      # Multi-stage Dockerfiles (engine, gateway, operator) & 3-shard docker-compose.yaml
 │   ├── helm/kiba/   # Production Helm chart (StatefulSet+Gateway, Operator, ServiceMonitor & Grafana dashboard)
-│   └── operator/    # Zero-dependency Go Kubernetes Operator (`KibaCluster` v1alpha1 + autonomous rebalancing)
+│   └── operator/    # Zero-dependency Go Kubernetes Operator (`KibaCluster` v1alpha1 + autonomous rebalance/drain)
 ├── docs/
 │   └── ARCHITECTURE.md
 ├── go.mod           # Go module (stdlib-only services & SDK layer)
@@ -50,13 +52,13 @@ kiba/
 
 ## Quickstart
 
-Requires [Odin](https://odin-lang.org/), [Go](https://go.dev/) (1.24+), and [Just](https://github.com/casey/just).
+Requires [Odin](https://odin-lang.org/), [Go](https://go.dev/) (1.24+), [pnpm](https://pnpm.io/) (for `ui/`), and [Just](https://github.com/casey/just).
 
 ```bash
 # List available recipes
 just
 
-# Build the Odin engine, Go gateway, and Kubernetes operator
+# Build the Odin engine, Go gateway (with embedded Web UI), and Kubernetes operator
 just build
 
 # Run all unit tests (Odin engine, Go services/SDK, and K8s operator)
@@ -74,13 +76,24 @@ just bench-kql
 helm install kiba deploy/helm/kiba \
   --set monitoring.serviceMonitor.enabled=true \
   --set monitoring.grafanaDashboard.enabled=true
-# Or with the KibaCluster Operator (auto-rebalances shards on scale transitions):
+# Or with the KibaCluster Operator (auto-rebalances on scale-out/RF change and drains on scale-down):
 helm install kiba-operator deploy/helm/kiba --set operator.enabled=true
 kubectl apply -f deploy/operator/samples/kibacluster.yaml
 
 # Or run a local 3-shard cluster via Docker Compose or bare metal
 docker compose -f deploy/docker/docker-compose.yaml up --build
 ```
+
+### Gateway Web UI & Admin Security
+
+`kiba-gateway` embeds the Vite+ observability dashboard at `GET /` (built via `just ui-build` into `internal/ui/dist`):
+
+- **`-ui-readonly`**: Hides destructive UI actions (Seed Demo, Flush, Compact, Rebalance) and blocks unauthenticated `POST /v1/admin/*` requests with `403 Forbidden`.
+- **`-admin-token` / `KIBA_ADMIN_TOKEN`**: Requires `Authorization: Bearer <token>` on `POST /v1/admin/{flush,compact,rebalance,drain}` (verified in constant time).
+- **`-admin-addr`**: Exposes `/v1/admin/*` on a dedicated private listener and disables admin routes on the public `-addr` listener.
+- **`POST /v1/admin/drain`**: Accepts `{"target_shards": N}` to copy, verify digests, and prune departing shards `[N..current)` for zero-data-loss scale-down (used automatically by `kiba-operator`).
+
+Shards persist active `.kseg` segment membership in an atomic `MANIFEST` file (`fsync` temp + rename + directory `fsync`) so crashed flushes, compactions, and prunes recover cleanly with orphan cleanup on restart.
 
 ## Architecture
 

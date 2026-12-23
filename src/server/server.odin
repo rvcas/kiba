@@ -15,28 +15,36 @@ import "../shard"
 WIRE_MAGIC :: [4]u8{'K', 'I', 'B', 'A'}
 WIRE_VERSION :: u8(1)
 WIRE_FLAG_HAS_VBUCKET_MASK :: u16(1 << 0)
+WIRE_FLAG_MORE_CHUNKS :: u16(1 << 1)
 MAX_FRAME_BYTES :: 128 * 1024 * 1024 // 128 MiB safety guard
+MAX_INGEST_ROWS :: u32(2_000_000)
+MAX_CONNECTIONS :: 256
+RECV_CHUNK_BYTES :: 64 * 1024
+BUF_SHRINK_THRESHOLD :: 4 * 1024 * 1024
+CONN_IO_TIMEOUT :: 60 * time.Second
 
 Wire_Op :: enum u8 {
-	Ping               = 0x01,
-	Ingest_Batch       = 0x02,
-	Flush              = 0x03,
-	Compact            = 0x04,
-	Query_Plan         = 0x05,
-	Query_Dsl          = 0x06,
-	Vbucket_Counts     = 0x07,
-	Export_Vbuckets    = 0x08,
-	Prune_Vbuckets     = 0x09,
+	Ping                = 0x01,
+	Ingest_Batch        = 0x02,
+	Flush               = 0x03,
+	Compact             = 0x04,
+	Query_Plan          = 0x05,
+	Query_Dsl           = 0x06,
+	Vbucket_Counts      = 0x07,
+	Export_Vbuckets     = 0x08,
+	Prune_Vbuckets      = 0x09,
+	Vbucket_Digests     = 0x0A,
 
-	Pong               = 0x81,
-	Ingest_Ack         = 0x82,
-	Ok                 = 0x83,
-	Compact_Ack        = 0x84,
-	Query_Result       = 0x85,
-	Vbucket_Counts_Ack = 0x86,
-	Export_Ack         = 0x87,
-	Prune_Ack          = 0x88,
-	Error              = 0xFF,
+	Pong                = 0x81,
+	Ingest_Ack          = 0x82,
+	Ok                  = 0x83,
+	Compact_Ack         = 0x84,
+	Query_Result        = 0x85,
+	Vbucket_Counts_Ack  = 0x86,
+	Export_Ack          = 0x87,
+	Prune_Ack           = 0x88,
+	Vbucket_Digests_Ack = 0x89,
+	Error               = 0xFF,
 }
 
 Wire_Frame_Header :: struct #packed {
@@ -73,16 +81,25 @@ Server_Config :: struct {
 	retention_ns:         i64, // 0 = keep forever; >0 drops segments with max_ts_ns < now - retention_ns
 }
 
+@(private)
+Conn_Entry :: struct {
+	sock:     net.TCP_Socket,
+	thr:      ^thread.Thread,
+	finished: bool,
+}
+
 // Server wraps one durable Kiba Shard behind an RW_Mutex-synchronized TCP listener with
 // concurrent queries, background flush/compaction/TTL maintenance, and graceful SIGINT/SIGTERM shutdown.
 Server :: struct {
-	cfg:            Server_Config,
-	sh:             ^shard.Shard,
-	rw:             sync.RW_Mutex,
-	listen_ep:      net.Endpoint,
-	sock:           net.TCP_Socket,
-	last_flush_ns:  i64,
-	stopping:       bool,
+	cfg:           Server_Config,
+	sh:            ^shard.Shard,
+	rw:            sync.RW_Mutex,
+	conn_mu:       sync.Mutex,
+	conns:         [dynamic]^Conn_Entry,
+	listen_ep:     net.Endpoint,
+	sock:          net.TCP_Socket,
+	last_flush_ns: i64,
+	stopping:      bool,
 }
 
 @(private)
@@ -102,6 +119,7 @@ server_should_stop :: #force_inline proc(srv: ^Server) -> bool {
 Conn_Args :: struct {
 	srv:    ^Server,
 	client: net.TCP_Socket,
+	entry:  ^Conn_Entry,
 }
 
 @(private)
@@ -113,6 +131,21 @@ recv_exact :: proc(sock: net.TCP_Socket, buf: []u8) -> bool {
 			return false
 		}
 		got += n
+	}
+	return true
+}
+
+@(private)
+recv_body_chunked :: proc(sock: net.TCP_Socket, buf: ^[dynamic]u8, body_len: int) -> bool {
+	clear(buf)
+	read := 0
+	for read < body_len {
+		step := min(RECV_CHUNK_BYTES, body_len - read)
+		resize(buf, read + step)
+		if !recv_exact(sock, buf[read : read+step]) {
+			return false
+		}
+		read += step
 	}
 	return true
 }
@@ -131,12 +164,15 @@ send_exact :: proc(sock: net.TCP_Socket, buf: []u8) -> bool {
 }
 
 @(private)
-send_frame :: proc(sock: net.TCP_Socket, op: Wire_Op, body: []u8) -> bool {
+send_frame :: proc(sock: net.TCP_Socket, op: Wire_Op, body: []u8, flags: u16 = 0) -> bool {
+	if len(body) > MAX_FRAME_BYTES {
+		return false
+	}
 	hdr := Wire_Frame_Header {
 		magic   = WIRE_MAGIC,
 		version = WIRE_VERSION,
 		op      = u8(op),
-		flags   = 0,
+		flags   = u16le(flags),
 		length  = u32le(len(body)),
 	}
 	if !send_exact(sock, mem.ptr_to_bytes(&hdr)) {
@@ -160,6 +196,16 @@ send_error :: proc(sock: net.TCP_Socket, msg: string) -> bool {
 }
 
 @(private)
+shrink_buf_if_large :: proc(buf: ^[dynamic]u8) {
+	if cap(buf^) > BUF_SHRINK_THRESHOLD {
+		delete(buf^)
+		buf^ = make([dynamic]u8, 0, RECV_CHUNK_BYTES)
+	} else {
+		clear(buf)
+	}
+}
+
+@(private)
 handle_ingest_batch :: proc(srv: ^Server, body: []u8) -> (rows_written: u32, err_msg: string, ok: bool) {
 	if len(body) < 4 {
 		return 0, "truncated ingest batch", false
@@ -167,6 +213,12 @@ handle_ingest_batch :: proc(srv: ^Server, body: []u8) -> (rows_written: u32, err
 	row_count := u32(intrinsics.unaligned_load((^u32le)(raw_data(body))))
 	if row_count == 0 {
 		return 0, "", true
+	}
+	if row_count > MAX_INGEST_ROWS {
+		return 0, "ingest batch row count exceeds limit", false
+	}
+	if u64(row_count) * u64(size_of(shard.Wal_Row_Header)) > u64(len(body) - 4) {
+		return 0, "truncated ingest batch row headers", false
 	}
 
 	b := batch.batch_init(row_count, max(4096, len(body)))
@@ -181,12 +233,12 @@ handle_ingest_batch :: proc(srv: ^Server, body: []u8) -> (rows_written: u32, err
 		rh := intrinsics.unaligned_load((^shard.Wal_Row_Header)(mem.ptr_offset(base, pos)))
 		pos += size_of(shard.Wal_Row_Header)
 
-		plen := int(u32(rh.payload_len))
-		if pos + plen > len(body) {
+		plen := u64(u32(rh.payload_len))
+		if plen > u64(len(body) - pos) {
 			return 0, "truncated row payload in ingest batch", false
 		}
-		payload := body[pos : pos+plen]
-		pos += plen
+		payload := body[pos : pos+int(plen)]
+		pos += int(plen)
 
 		env := batch.Event_Envelope {
 			timestamp_ns = i64(rh.timestamp_ns),
@@ -210,17 +262,52 @@ handle_ingest_batch :: proc(srv: ^Server, body: []u8) -> (rows_written: u32, err
 }
 
 @(private)
+reap_finished_conns :: proc(srv: ^Server) {
+	done := make([dynamic]^Conn_Entry, 0, 8)
+	defer delete(done)
+
+	sync.mutex_lock(&srv.conn_mu)
+	i := 0
+	for i < len(srv.conns) {
+		c := srv.conns[i]
+		if c.finished {
+			append(&done, c)
+			unordered_remove(&srv.conns, i)
+		} else {
+			i += 1
+		}
+	}
+	sync.mutex_unlock(&srv.conn_mu)
+
+	for c in done {
+		if c.thr != nil {
+			thread.join(c.thr)
+			thread.destroy(c.thr)
+		}
+		free(c)
+	}
+}
+
+@(private)
 handle_connection :: proc(t: ^thread.Thread) {
 	args := (^Conn_Args)(t.data)
 	srv := args.srv
 	client := args.client
+	entry := args.entry
 	free(args)
-	defer net.close(client)
+	defer {
+		sync.mutex_lock(&srv.conn_mu)
+		entry.finished = true
+		sync.mutex_unlock(&srv.conn_mu)
+		net.close(client)
+	}
 
 	_ = net.set_option(client, .TCP_Nodelay, true)
+	_ = net.set_option(client, .Receive_Timeout, CONN_IO_TIMEOUT)
+	_ = net.set_option(client, .Send_Timeout, CONN_IO_TIMEOUT)
 
-	req_buf := make([dynamic]u8, 0, 64 * 1024)
-	resp_buf := make([dynamic]u8, 0, 64 * 1024)
+	req_buf := make([dynamic]u8, 0, RECV_CHUNK_BYTES)
+	resp_buf := make([dynamic]u8, 0, RECV_CHUNK_BYTES)
 	defer {
 		delete(req_buf)
 		delete(resp_buf)
@@ -242,10 +329,11 @@ handle_connection :: proc(t: ^thread.Thread) {
 			return
 		}
 
-		resize(&req_buf, body_len)
-		if body_len > 0 && !recv_exact(client, req_buf[:body_len]) {
+		if body_len > 0 && !recv_body_chunked(client, &req_buf, body_len) {
 			return
 		}
+
+		has_vbucket_mask := (u16(hdr.flags) & WIRE_FLAG_HAS_VBUCKET_MASK) != 0
 
 		switch Wire_Op(hdr.op) {
 		case .Ping:
@@ -303,9 +391,10 @@ handle_connection :: proc(t: ^thread.Thread) {
 		case .Query_Plan:
 			vbucket_mask: u64 = 0
 			plan_off := 0
-			if (u16(hdr.flags) & WIRE_FLAG_HAS_VBUCKET_MASK) != 0 {
+			if has_vbucket_mask {
 				if body_len < 8 {
 					if !send_error(client, "truncated vbucket_mask in QUERY_PLAN") { return }
+					shrink_buf_if_large(&req_buf)
 					continue
 				}
 				vbucket_mask = u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
@@ -313,10 +402,12 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 			// Shared read lock allows unlimited concurrent queries to run in parallel!
 			sync.rw_mutex_shared_lock(&srv.rw)
-			ok := kql.execute_plan_wire(srv.sh, req_buf[plan_off:body_len], &resp_buf, context.allocator, vbucket_mask)
+			ok := kql.execute_plan_wire(srv.sh, req_buf[plan_off:body_len], &resp_buf, context.allocator, vbucket_mask, has_vbucket_mask)
 			sync.rw_mutex_shared_unlock(&srv.rw)
 			if !ok {
 				if !send_error(client, "invalid KPLN query plan") { return }
+			} else if len(resp_buf) > MAX_FRAME_BYTES {
+				if !send_error(client, "query result exceeds max frame size") { return }
 			} else {
 				if !send_frame(client, .Query_Result, resp_buf[:]) { return }
 			}
@@ -324,9 +415,10 @@ handle_connection :: proc(t: ^thread.Thread) {
 		case .Query_Dsl:
 			vbucket_mask: u64 = 0
 			off := 0
-			if (u16(hdr.flags) & WIRE_FLAG_HAS_VBUCKET_MASK) != 0 {
+			if has_vbucket_mask {
 				if body_len < 8 {
 					if !send_error(client, "truncated vbucket_mask in QUERY_DSL") { return }
+					shrink_buf_if_large(&req_buf)
 					continue
 				}
 				vbucket_mask = u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
@@ -334,21 +426,25 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 			if off + 12 > body_len {
 				if !send_error(client, "truncated QUERY_DSL payload") { return }
+				shrink_buf_if_large(&req_buf)
 				continue
 			}
 			now_ns := i64(intrinsics.unaligned_load((^i64le)(mem.ptr_offset(raw_data(req_buf), off))))
-			dsl_len := int(u32(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(req_buf), off + 8)))))
-			if off + 12 + dsl_len > body_len {
+			dsl_len := u64(u32(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(req_buf), off + 8)))))
+			if dsl_len > u64(body_len - (off + 12)) {
 				if !send_error(client, "truncated DSL bytes") { return }
+				shrink_buf_if_large(&req_buf)
 				continue
 			}
-			dsl := string(req_buf[off+12 : off+12+dsl_len])
+			dsl := string(req_buf[off+12 : off+12+int(dsl_len)])
 
 			sync.rw_mutex_shared_lock(&srv.rw)
-			emsg, ok := kql.execute_dsl_wire(srv.sh, dsl, now_ns, &resp_buf, context.allocator, vbucket_mask)
+			emsg, ok := kql.execute_dsl_wire(srv.sh, dsl, now_ns, &resp_buf, context.allocator, vbucket_mask, has_vbucket_mask)
 			sync.rw_mutex_shared_unlock(&srv.rw)
 			if !ok {
 				if !send_error(client, emsg) { return }
+			} else if len(resp_buf) > MAX_FRAME_BYTES {
+				if !send_error(client, "query result exceeds max frame size") { return }
 			} else {
 				if !send_frame(client, .Query_Result, resp_buf[:]) { return }
 			}
@@ -364,53 +460,66 @@ handle_connection :: proc(t: ^thread.Thread) {
 			}
 			if !send_frame(client, .Vbucket_Counts_Ack, mem.ptr_to_bytes(&payload)) { return }
 
+		case .Vbucket_Digests:
+			sync.rw_mutex_shared_lock(&srv.rw)
+			digests := shard.shard_vbucket_digests(srv.sh, context.allocator)
+			sync.rw_mutex_shared_unlock(&srv.rw)
+
+			if !send_frame(client, .Vbucket_Digests_Ack, mem.ptr_to_bytes(&digests)) { return }
+
 		case .Export_Vbuckets:
-			if body_len < 8 {
-				if !send_error(client, "truncated EXPORT_VBUCKETS mask") { return }
+			if body_len < 8 || (body_len > 8 && body_len < 24) {
+				if !send_error(client, "truncated EXPORT_VBUCKETS request") { return }
+				shrink_buf_if_large(&req_buf)
 				continue
 			}
 			export_mask := u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
+			skip_rows: u64 = 0
+			max_bytes := MAX_FRAME_BYTES
+			max_rows := max(u32)
+			if body_len >= 24 {
+				skip_rows = u64(intrinsics.unaligned_load((^u64le)(mem.ptr_offset(raw_data(req_buf), 8))))
+				req_max_bytes := int(u32(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(req_buf), 16)))))
+				req_max_rows := u32(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(req_buf), 20))))
+				if req_max_bytes > 0 && req_max_bytes < max_bytes {
+					max_bytes = req_max_bytes
+				}
+				if req_max_rows > 0 {
+					max_rows = req_max_rows
+				}
+			}
 
-			exp_batch := batch.batch_init(1024, 64 * 1024)
 			sync.rw_mutex_shared_lock(&srv.rw)
-			ok := shard.shard_export_vbuckets(srv.sh, export_mask, &exp_batch)
+			_, has_more, ok := shard.shard_export_vbuckets_chunk(
+				srv.sh,
+				export_mask,
+				skip_rows,
+				max_bytes,
+				max_rows,
+				&resp_buf,
+				context.allocator,
+			)
 			sync.rw_mutex_shared_unlock(&srv.rw)
 
 			if !ok {
-				batch.batch_destroy(&exp_batch)
 				if !send_error(client, "shard_export_vbuckets failed") { return }
+				shrink_buf_if_large(&req_buf)
+				shrink_buf_if_large(&resp_buf)
 				continue
 			}
-
-			// Serialize directly into the exact INGEST_BATCH wire format so peer shards can ingest zero-copy!
-			clear(&resp_buf)
-			rc_buf: [4]u8
-			intrinsics.unaligned_store((^u32le)(raw_data(rc_buf[:])), u32le(exp_batch.count))
-			append(&resp_buf, ..rc_buf[:])
-			for i := 0; i < int(exp_batch.count); i += 1 {
-				payload := batch.batch_payload(&exp_batch, u32(i))
-				rh := shard.Wal_Row_Header {
-					timestamp_ns = i64le(exp_batch.timestamps_ns[i]),
-					shard_key    = u64le(exp_batch.shard_keys[i]),
-					kind         = u8(exp_batch.kinds[i]),
-					severity     = exp_batch.severities[i],
-					payload_len  = u32le(len(payload)),
-					trace_id     = exp_batch.trace_ids[i],
-					span_id      = exp_batch.span_ids[i],
-				}
-				old_len := len(resp_buf)
-				resize(&resp_buf, old_len + size_of(shard.Wal_Row_Header) + len(payload))
-				mem.copy(&resp_buf[old_len], &rh, size_of(shard.Wal_Row_Header))
-				if len(payload) > 0 {
-					mem.copy(&resp_buf[old_len + size_of(shard.Wal_Row_Header)], raw_data(payload), len(payload))
-				}
+			if len(resp_buf) > MAX_FRAME_BYTES {
+				if !send_error(client, "exported row exceeds max frame size") { return }
+				shrink_buf_if_large(&req_buf)
+				shrink_buf_if_large(&resp_buf)
+				continue
 			}
-			batch.batch_destroy(&exp_batch)
-			if !send_frame(client, .Export_Ack, resp_buf[:]) { return }
+			flags: u16 = WIRE_FLAG_MORE_CHUNKS if has_more else 0
+			if !send_frame(client, .Export_Ack, resp_buf[:], flags) { return }
 
 		case .Prune_Vbuckets:
 			if body_len < 8 {
 				if !send_error(client, "truncated PRUNE_VBUCKETS keep_mask") { return }
+				shrink_buf_if_large(&req_buf)
 				continue
 			}
 			keep_mask := u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
@@ -426,9 +535,15 @@ handle_connection :: proc(t: ^thread.Thread) {
 				if !send_frame(client, .Prune_Ack, ack[:]) { return }
 			}
 
-		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Error:
+		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Vbucket_Digests_Ack, .Error:
 			if !send_error(client, "unexpected response opcode from client") { return }
+
+		case:
+			if !send_error(client, "unknown wire opcode") { return }
 		}
+
+		shrink_buf_if_large(&req_buf)
+		shrink_buf_if_large(&resp_buf)
 	}
 }
 
@@ -444,6 +559,8 @@ maintenance_loop :: proc(t: ^thread.Thread) {
 		}
 
 		now_ns := time.time_to_unix_nano(time.now())
+		has_cutoff := srv.cfg.retention_ns > 0 && now_ns >= min(i64) + srv.cfg.retention_ns
+		cutoff := now_ns - srv.cfg.retention_ns if has_cutoff else min(i64)
 
 		// 1. Check whether periodic flush, auto-compaction, or TTL drop is needed under a quick shared lock.
 		need_flush := false
@@ -458,8 +575,13 @@ maintenance_loop :: proc(t: ^thread.Thread) {
 		if srv.cfg.compact_l0_threshold >= 2 && int(st.l0_count) >= srv.cfg.compact_l0_threshold {
 			need_compact = true
 		}
-		if srv.cfg.retention_ns > 0 && st.segment_count > 0 && st.min_ts_ns < (now_ns - srv.cfg.retention_ns) {
-			need_ttl = true
+		if has_cutoff {
+			for seg in srv.sh.segments {
+				if seg.reader.header.max_ts_ns < cutoff {
+					need_ttl = true
+					break
+				}
+			}
 		}
 		sync.rw_mutex_shared_unlock(&srv.rw)
 
@@ -468,16 +590,23 @@ maintenance_loop :: proc(t: ^thread.Thread) {
 		}
 
 		sync.rw_mutex_lock(&srv.rw)
-		if need_flush && srv.sh.memtable.count > 0 {
+		if need_flush && srv.cfg.flush_interval_ns > 0 && srv.sh.memtable.count > 0 && (now_ns - srv.last_flush_ns) >= srv.cfg.flush_interval_ns {
 			if shard.shard_flush(srv.sh) {
 				srv.last_flush_ns = now_ns
 			}
 		}
-		if need_compact {
-			_, _ = shard.shard_compact_l0(srv.sh)
+		if need_compact && srv.cfg.compact_l0_threshold >= 2 {
+			l0_count := 0
+			for seg in srv.sh.segments {
+				if seg.level == 0 {
+					l0_count += 1
+				}
+			}
+			if l0_count >= srv.cfg.compact_l0_threshold {
+				_, _ = shard.shard_compact_l0(srv.sh)
+			}
 		}
-		if need_ttl {
-			cutoff := now_ns - srv.cfg.retention_ns
+		if need_ttl && has_cutoff {
 			dropped, freed := shard.shard_drop_before(srv.sh, cutoff)
 			if dropped > 0 {
 				fmt.printfln("kiba-engine retention: dropped %d expired segments (%d bytes freed)", dropped, freed)
@@ -522,14 +651,15 @@ run_shard_server :: proc(cfg: Server_Config) -> bool {
 	srv := Server {
 		cfg           = cfg,
 		sh            = &sh,
+		conns         = make([dynamic]^Conn_Entry, 0, 16),
 		listen_ep     = ep,
 		sock          = listen_sock,
 		last_flush_ns = time.time_to_unix_nano(time.now()),
 	}
+	defer delete(srv.conns)
 
 	maint_thr := thread.create(maintenance_loop)
 	if maint_thr != nil {
-		maint_thr.init_context = context
 		maint_thr.data = &srv
 		thread.start(maint_thr)
 	}
@@ -546,27 +676,68 @@ run_shard_server :: proc(cfg: Server_Config) -> bool {
 	)
 
 	for !server_should_stop(&srv) {
+		reap_finished_conns(&srv)
+
 		client, _, aerr := net.accept_tcp(listen_sock)
 		if aerr != nil {
 			time.sleep(20 * time.Millisecond)
 			continue
 		}
+
+		sync.mutex_lock(&srv.conn_mu)
+		active := len(srv.conns)
+		sync.mutex_unlock(&srv.conn_mu)
+		if active >= MAX_CONNECTIONS {
+			_ = send_error(client, "max connections reached")
+			net.close(client)
+			continue
+		}
+
 		_ = net.set_blocking(client, true)
+		entry := new(Conn_Entry)
+		entry.sock = client
+
 		args := new(Conn_Args)
 		args.srv = &srv
 		args.client = client
+		args.entry = entry
+
 		if thr := thread.create(handle_connection); thr != nil {
-			thr.init_context = context
+			entry.thr = thr
 			thr.data = args
+			sync.mutex_lock(&srv.conn_mu)
+			append(&srv.conns, entry)
+			sync.mutex_unlock(&srv.conn_mu)
 			thread.start(thr)
 		} else {
 			free(args)
+			free(entry)
 			net.close(client)
 		}
 	}
 
-	// Graceful shutdown: stop background maintenance and flush hot memtable cleanly to disk.
+	// Graceful shutdown: wake all active client sockets, join all threads, then flush hot memtable.
 	sync.atomic_store(&srv.stopping, true)
+
+	sync.mutex_lock(&srv.conn_mu)
+	for c in srv.conns {
+		if !c.finished {
+			_ = net.shutdown(c.sock, .Both)
+		}
+	}
+	sync.mutex_unlock(&srv.conn_mu)
+
+	for {
+		sync.mutex_lock(&srv.conn_mu)
+		remaining := len(srv.conns)
+		sync.mutex_unlock(&srv.conn_mu)
+		if remaining == 0 {
+			break
+		}
+		reap_finished_conns(&srv)
+		time.sleep(5 * time.Millisecond)
+	}
+
 	if maint_thr != nil {
 		thread.join(maint_thr)
 		thread.destroy(maint_thr)

@@ -1,13 +1,16 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.24-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src
 COPY deploy/operator/go.mod ./
 COPY deploy/operator/cmd/ ./cmd/
 COPY deploy/operator/internal/ ./internal/
 
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /kiba-operator ./cmd/kiba-operator
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /kiba-operator ./cmd/kiba-operator
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
