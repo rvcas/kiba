@@ -80,6 +80,20 @@ func newMockK8sServer(t *testing.T) (*mockK8sServer, *httptest.Server) {
 			raw, _ := io.ReadAll(r.Body)
 			var obj map[string]any
 			_ = json.Unmarshal(raw, &obj)
+			if strings.Contains(p, "/statefulsets/") {
+				if spec, ok := obj["spec"].(map[string]any); ok {
+					if _, bad := spec["volumeClaimTemplates"]; bad {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						_, _ = w.Write([]byte(`{"kind":"Status","code":422,"message":"Forbidden: updates to statefulset spec.volumeClaimTemplates are forbidden"}`))
+						return
+					}
+					if _, bad := spec["serviceName"]; bad {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						_, _ = w.Write([]byte(`{"kind":"Status","code":422,"message":"Forbidden: updates to statefulset spec.serviceName are forbidden"}`))
+						return
+					}
+				}
+			}
 			m.objects[p] = obj
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(obj)

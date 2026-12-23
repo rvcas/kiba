@@ -66,6 +66,10 @@ test-operator:
 test-cluster: build-engine
     KIBA_ENGINE_BIN=$PWD/{{engine_bin}} go test -v -race -count=1 ./internal/cluster/... ./cmd/kiba-gateway/...
 
+# Run live Kubernetes end-to-end tests in a local kind cluster (requires docker, kind, kubectl, helm, jq)
+test-k8s:
+    ./deploy/scripts/e2e-kind.sh
+
 # Type-check Odin and vet Go without emitting binaries
 check:
     odin check {{engine_src}} -vet

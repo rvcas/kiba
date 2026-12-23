@@ -138,15 +138,20 @@ func (c *Client) ListKibaClusters(ctx context.Context, namespace string) ([]api.
 }
 
 // ApplyResource idempotently creates (POST) or merge-patches (PATCH) a Kubernetes resource.
-// Using merge-patch on existing resources preserves immutable cluster-assigned fields like Service.spec.clusterIP.
 func (c *Client) ApplyResource(ctx context.Context, collectionPath, name string, obj any) error {
+	return c.ApplyResourceWithPatch(ctx, collectionPath, name, obj, obj)
+}
+
+// ApplyResourceWithPatch creates a resource using createObj if absent, or merge-patches it
+// using patchObj if it already exists (avoiding immutable fields like StatefulSet.spec.volumeClaimTemplates).
+func (c *Client) ApplyResourceWithPatch(ctx context.Context, collectionPath, name string, createObj, patchObj any) error {
 	itemPath := collectionPath + "/" + name
 	code, body, err := c.do(ctx, http.MethodGet, itemPath, "", nil)
 	if err != nil {
 		return err
 	}
 	if code == http.StatusNotFound {
-		pcode, pbody, perr := c.do(ctx, http.MethodPost, collectionPath, "application/json", obj)
+		pcode, pbody, perr := c.do(ctx, http.MethodPost, collectionPath, "application/json", createObj)
 		if perr != nil {
 			return perr
 		}
@@ -159,7 +164,7 @@ func (c *Client) ApplyResource(ctx context.Context, collectionPath, name string,
 		return fmt.Errorf("get %s HTTP %d: %s", itemPath, code, string(body))
 	}
 
-	pcode, pbody, perr := c.do(ctx, http.MethodPatch, itemPath, "application/merge-patch+json", obj)
+	pcode, pbody, perr := c.do(ctx, http.MethodPatch, itemPath, "application/merge-patch+json", patchObj)
 	if perr != nil {
 		return perr
 	}

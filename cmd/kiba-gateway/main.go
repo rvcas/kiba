@@ -116,6 +116,13 @@ func newHTTPHandler(coord *cluster.Coordinator, reg *metrics.Registry) http.Hand
 	}
 	mux := http.NewServeMux()
 
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status":  "ok",
+			"service": "kiba-gateway",
+		})
+	})
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		shards := coord.Health()
 		allHealthy := true

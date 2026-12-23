@@ -96,7 +96,7 @@ jobs:
           ./bin/kiba-engine bench-kql 100000
 
   helm-and-docker:
-    name: Helm Chart & Dockerfiles
+    name: Helm Chart, Dockerfiles & Kind K8s E2E
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -121,10 +121,21 @@ jobs:
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Validate Dockerfiles build (gateway & operator)
+      - name: Build Kiba images (gateway, operator, engine)
         run: |
-          docker buildx build --file deploy/docker/Dockerfile.gateway .
-          docker buildx build --file deploy/docker/Dockerfile.operator .
+          set -euo pipefail
+          docker buildx build --load --file deploy/docker/Dockerfile.gateway  --tag ghcr.io/rvcas/kiba-gateway:e2e .
+          docker buildx build --load --file deploy/docker/Dockerfile.operator --tag ghcr.io/rvcas/kiba-operator:e2e .
+          docker buildx build --load --file deploy/docker/Dockerfile.engine   --tag ghcr.io/rvcas/kiba-engine:e2e .
 
-      - name: Validate Dockerfile build (Odin engine)
-        run: docker buildx build --file deploy/docker/Dockerfile.engine .
+      - name: Install kind
+        run: |
+          set -euo pipefail
+          curl -fsSL https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64 -o /tmp/kind
+          chmod +x /tmp/kind
+          sudo mv /tmp/kind /usr/local/bin/kind
+          kind version
+          kubectl version --client
+
+      - name: Run live Kubernetes E2E (Operator + Helm + OTLP + KQL + Prometheus + Scale 2->3)
+        run: SKIP_BUILD=1 KIBA_IMAGE_TAG=e2e ./deploy/scripts/e2e-kind.sh

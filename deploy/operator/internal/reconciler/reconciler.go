@@ -82,7 +82,22 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 			}},
 		},
 	}
-	if err := client.ApplyResource(ctx, fmt.Sprintf("/api/v1/namespaces/%s/services", ns), headlessName, headlessSvc); err != nil {
+	headlessSvcPatch := map[string]any{
+		"metadata": map[string]any{
+			"labels":          shardLabels,
+			"ownerReferences": refs,
+		},
+		"spec": map[string]any{
+			"publishNotReadyAddresses": true,
+			"selector":                 shardLabels,
+			"ports": []map[string]any{{
+				"name":       "kiba-wire",
+				"port":       shardPort,
+				"targetPort": shardPort,
+			}},
+		},
+	}
+	if err := client.ApplyResourceWithPatch(ctx, fmt.Sprintf("/api/v1/namespaces/%s/services", ns), headlessName, headlessSvc, headlessSvcPatch); err != nil {
 		return api.KibaClusterStatus{}, fmt.Errorf("reconcile headless service: %w", err)
 	}
 
@@ -112,6 +127,57 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 		engineArgs = append(engineArgs, "--retention", c.Spec.Engine.Retention)
 	}
 
+	stsTemplate := map[string]any{
+		"metadata": map[string]any{"labels": shardLabels},
+		"spec": map[string]any{
+			"terminationGracePeriodSeconds": int64(30),
+			"securityContext": map[string]any{
+				"runAsNonRoot": nonRoot,
+				"runAsUser":    uid,
+				"fsGroup":      uid,
+			},
+			"topologySpreadConstraints": []map[string]any{{
+				"maxSkew":           1,
+				"topologyKey":       "kubernetes.io/hostname",
+				"whenUnsatisfiable": "ScheduleAnyway",
+				"labelSelector":     map[string]any{"matchLabels": shardLabels},
+			}},
+			"containers": []map[string]any{{
+				"name":            "kiba-engine",
+				"image":           c.Spec.Engine.Image,
+				"imagePullPolicy": c.Spec.Engine.ImagePullPolicy,
+				"args":            engineArgs,
+				"ports": []map[string]any{{
+					"name":          "kiba-wire",
+					"containerPort": shardPort,
+				}},
+				"volumeMounts": []map[string]any{{
+					"name":      "data",
+					"mountPath": "/var/lib/kiba",
+				}},
+				"readinessProbe": map[string]any{
+					"tcpSocket":           map[string]any{"port": shardPort},
+					"initialDelaySeconds": 2,
+					"periodSeconds":       5,
+				},
+				"livenessProbe": map[string]any{
+					"tcpSocket":           map[string]any{"port": shardPort},
+					"initialDelaySeconds": 5,
+					"periodSeconds":       15,
+				},
+				"resources": map[string]any{
+					"requests": map[string]any{
+						"cpu":    c.Spec.Engine.CPURequest,
+						"memory": c.Spec.Engine.MemoryRequest,
+					},
+					"limits": map[string]any{
+						"memory": c.Spec.Engine.MemoryLimit,
+					},
+				},
+			}},
+		},
+	}
+
 	sts := map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "StatefulSet",
@@ -126,63 +192,24 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 			"replicas":            c.Spec.Shards,
 			"podManagementPolicy": "Parallel",
 			"selector":            map[string]any{"matchLabels": shardLabels},
-			"template": map[string]any{
-				"metadata": map[string]any{"labels": shardLabels},
-				"spec": map[string]any{
-					"terminationGracePeriodSeconds": int64(30),
-					"securityContext": map[string]any{
-						"runAsNonRoot": nonRoot,
-						"runAsUser":    uid,
-						"fsGroup":      uid,
-					},
-					"topologySpreadConstraints": []map[string]any{{
-						"maxSkew":           1,
-						"topologyKey":       "kubernetes.io/hostname",
-						"whenUnsatisfiable": "ScheduleAnyway",
-						"labelSelector":     map[string]any{"matchLabels": shardLabels},
-					}},
-					"containers": []map[string]any{{
-						"name":            "kiba-engine",
-						"image":           c.Spec.Engine.Image,
-						"imagePullPolicy": c.Spec.Engine.ImagePullPolicy,
-						"args":            engineArgs,
-						"ports": []map[string]any{{
-							"name":          "kiba-wire",
-							"containerPort": shardPort,
-						}},
-						"volumeMounts": []map[string]any{{
-							"name":      "data",
-							"mountPath": "/var/lib/kiba",
-						}},
-						"readinessProbe": map[string]any{
-							"tcpSocket":           map[string]any{"port": shardPort},
-							"initialDelaySeconds": 2,
-							"periodSeconds":       5,
-						},
-						"livenessProbe": map[string]any{
-							"tcpSocket":           map[string]any{"port": shardPort},
-							"initialDelaySeconds": 5,
-							"periodSeconds":       15,
-						},
-						"resources": map[string]any{
-							"requests": map[string]any{
-								"cpu":    c.Spec.Engine.CPURequest,
-								"memory": c.Spec.Engine.MemoryRequest,
-							},
-							"limits": map[string]any{
-								"memory": c.Spec.Engine.MemoryLimit,
-							},
-						},
-					}},
-				},
-			},
+			"template":            stsTemplate,
 			"volumeClaimTemplates": []map[string]any{{
 				"metadata": map[string]any{"name": "data"},
 				"spec":     pvcSpec,
 			}},
 		},
 	}
-	if err := client.ApplyResource(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", ns), stsName, sts); err != nil {
+	stsPatch := map[string]any{
+		"metadata": map[string]any{
+			"labels":          shardLabels,
+			"ownerReferences": refs,
+		},
+		"spec": map[string]any{
+			"replicas": c.Spec.Shards,
+			"template": stsTemplate,
+		},
+	}
+	if err := client.ApplyResourceWithPatch(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", ns), stsName, sts, stsPatch); err != nil {
 		return api.KibaClusterStatus{}, fmt.Errorf("reconcile shard statefulset: %w", err)
 	}
 
@@ -192,6 +219,41 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 		"prometheus.io/scrape": "true",
 		"prometheus.io/port":   fmt.Sprintf("%d", c.Spec.Gateway.Port),
 		"prometheus.io/path":   "/metrics",
+	}
+	gwTemplate := map[string]any{
+		"metadata": map[string]any{
+			"labels":      gwLabels,
+			"annotations": gwAnnotations,
+		},
+		"spec": map[string]any{
+			"securityContext": map[string]any{
+				"runAsNonRoot": nonRoot,
+				"runAsUser":    uid,
+			},
+			"containers": []map[string]any{{
+				"name":            "kiba-gateway",
+				"image":           c.Spec.Gateway.Image,
+				"imagePullPolicy": c.Spec.Gateway.ImagePullPolicy,
+				"args": []string{
+					"-addr", fmt.Sprintf(":%d", c.Spec.Gateway.Port),
+					"-shards", strings.Join(endpoints, ","),
+				},
+				"ports": []map[string]any{{
+					"name":          "http",
+					"containerPort": c.Spec.Gateway.Port,
+				}},
+				"readinessProbe": map[string]any{
+					"httpGet":             map[string]any{"path": "/healthz", "port": c.Spec.Gateway.Port},
+					"initialDelaySeconds": 2,
+					"periodSeconds":       5,
+				},
+				"livenessProbe": map[string]any{
+					"httpGet":             map[string]any{"path": "/livez", "port": c.Spec.Gateway.Port},
+					"initialDelaySeconds": 5,
+					"periodSeconds":       15,
+				},
+			}},
+		},
 	}
 	gwDeploy := map[string]any{
 		"apiVersion": "apps/v1",
@@ -205,44 +267,20 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 		"spec": map[string]any{
 			"replicas": c.Spec.Gateway.Replicas,
 			"selector": map[string]any{"matchLabels": gwLabels},
-			"template": map[string]any{
-				"metadata": map[string]any{
-					"labels":      gwLabels,
-					"annotations": gwAnnotations,
-				},
-				"spec": map[string]any{
-					"securityContext": map[string]any{
-						"runAsNonRoot": nonRoot,
-						"runAsUser":    uid,
-					},
-					"containers": []map[string]any{{
-						"name":            "kiba-gateway",
-						"image":           c.Spec.Gateway.Image,
-						"imagePullPolicy": c.Spec.Gateway.ImagePullPolicy,
-						"args": []string{
-							"-addr", fmt.Sprintf(":%d", c.Spec.Gateway.Port),
-							"-shards", strings.Join(endpoints, ","),
-						},
-						"ports": []map[string]any{{
-							"name":          "http",
-							"containerPort": c.Spec.Gateway.Port,
-						}},
-						"readinessProbe": map[string]any{
-							"httpGet":             map[string]any{"path": "/healthz", "port": c.Spec.Gateway.Port},
-							"initialDelaySeconds": 2,
-							"periodSeconds":       5,
-						},
-						"livenessProbe": map[string]any{
-							"httpGet":             map[string]any{"path": "/healthz", "port": c.Spec.Gateway.Port},
-							"initialDelaySeconds": 5,
-							"periodSeconds":       15,
-						},
-					}},
-				},
-			},
+			"template": gwTemplate,
 		},
 	}
-	if err := client.ApplyResource(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", ns), gwName, gwDeploy); err != nil {
+	gwDeployPatch := map[string]any{
+		"metadata": map[string]any{
+			"labels":          gwLabels,
+			"ownerReferences": refs,
+		},
+		"spec": map[string]any{
+			"replicas": c.Spec.Gateway.Replicas,
+			"template": gwTemplate,
+		},
+	}
+	if err := client.ApplyResourceWithPatch(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", ns), gwName, gwDeploy, gwDeployPatch); err != nil {
 		return api.KibaClusterStatus{}, fmt.Errorf("reconcile gateway deployment: %w", err)
 	}
 
