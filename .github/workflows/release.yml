@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  ODIN_VERSION: dev-2026-12
+  GO_VERSION: "1.24"
+  REGISTRY: ghcr.io
+
+jobs:
+  build-binaries:
+    name: Build Linux Binaries (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Install clang, lld & Odin
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          mkdir -p ~/.local/odin /tmp/odin-dl
+          curl -fsSL "https://github.com/odin-lang/Odin/releases/download/${ODIN_VERSION}/odin-linux-${{ matrix.arch }}-${ODIN_VERSION}.tar.gz" \
+            -o /tmp/odin-dl/odin.tar.gz
+          tar -xzf /tmp/odin-dl/odin.tar.gz -C ~/.local/odin --strip-components=1
+          rm -rf /tmp/odin-dl
+
+      - name: Build portable release binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist/kiba
+          ~/.local/odin/odin build src -out:dist/kiba/kiba-engine -o:speed -no-bounds-check
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/kiba/kiba-gateway ./cmd/kiba-gateway
+          (cd deploy/operator && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../dist/kiba/kiba-operator ./cmd/kiba-operator)
+          cp LICENSE README.md dist/kiba/
+          tar -C dist -czf "dist/kiba-${{ steps.meta.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz" kiba
+          rm -rf dist/kiba
+          ls -lh dist/
+
+      - name: Upload binary archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiba-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  package-helm:
+    name: Package Helm Chart
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Package chart
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          mkdir -p dist
+          helm lint deploy/helm/kiba
+          helm package deploy/helm/kiba --version "${VER}" --app-version "${VER}" --destination dist
+
+      - name: Upload Helm archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiba-helm
+          path: dist/*.tgz
+
+  publish-containers:
+    name: Publish Multi-Arch Images (${{ matrix.component }})
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [engine, gateway, operator]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "image=${{ env.REGISTRY }}/${REPO_LOWER}-${{ matrix.component }}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.${{ matrix.component }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.ver }}
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:latest
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [build-binaries, package-helm, publish-containers]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*

@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ODIN_VERSION: dev-2026-12
+  JUST_VERSION: 1.60.0
+  GO_VERSION: "1.24"
+
+jobs:
+  engine-and-cluster:
+    name: Odin Engine, Go Services, Operator & 3-Shard Cluster
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enforce zero third-party Go dependencies
+        run: |
+          if [ -f go.sum ] || [ -f deploy/operator/go.sum ]; then
+            echo "ERROR: Unexpected go.sum found! Kiba targets zero third-party Go dependencies."
+            exit 1
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Install clang & lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Cache Odin & Just toolchain
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/odin
+            ~/.local/bin/just
+          key: tools-linux-amd64-${{ env.ODIN_VERSION }}-${{ env.JUST_VERSION }}
+
+      - name: Install Odin & Just
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.local/bin ~/.local/odin /tmp/tools-dl
+          curl -fsSL "https://github.com/odin-lang/Odin/releases/download/${ODIN_VERSION}/odin-linux-amd64-${ODIN_VERSION}.tar.gz" \
+            -o /tmp/tools-dl/odin.tar.gz
+          tar -xzf /tmp/tools-dl/odin.tar.gz -C ~/.local/odin --strip-components=1
+          curl -fsSL "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            -o /tmp/tools-dl/just.tar.gz
+          tar -xzf /tmp/tools-dl/just.tar.gz -C ~/.local/bin just
+          chmod +x ~/.local/odin/odin ~/.local/bin/just
+          rm -rf /tmp/tools-dl
+
+      - name: Configure PATH
+        run: |
+          ln -sf "$HOME/.local/odin/odin" "$HOME/.local/bin/odin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Print toolchain versions
+        run: |
+          odin version
+          go version
+          just --version
+
+      - name: Static checks (odin check -vet & go vet)
+        run: just check
+
+      - name: Unit tests (Odin memory-tracked + Go -race + Operator -race)
+        run: just test
+
+      - name: Live 3-shard Go gateway <-> Odin shard cluster integration test
+        run: just test-cluster
+
+      - name: Release build & smoke benchmarks (100k events)
+        run: |
+          just build-release
+          ls -lh bin/
+          ./bin/kiba-engine bench 100000
+          ./bin/kiba-engine bench-shard 100000
+          ./bin/kiba-engine bench-kql 100000
+
+  helm-and-docker:
+    name: Helm Chart & Dockerfiles
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint and template Helm chart (Standalone & Operator modes)
+        run: |
+          set -euo pipefail
+          helm lint deploy/helm/kiba
+          helm template kiba deploy/helm/kiba > /tmp/kiba-standalone.yaml
+          helm template kiba-op deploy/helm/kiba --set operator.enabled=true > /tmp/kiba-operator.yaml
+          grep -q "kind: StatefulSet" /tmp/kiba-standalone.yaml
+          grep -q "kiba-shard-0.kiba-shards" /tmp/kiba-standalone.yaml
+          grep -q "kind: ClusterRole" /tmp/kiba-operator.yaml
+
+      - name: Verify CRD matches between operator and Helm chart
+        run: diff -u deploy/operator/crds/kibacluster.kiba.dev.yaml deploy/helm/kiba/crds/kibacluster.kiba.dev.yaml
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate Dockerfiles build (gateway & operator)
+        run: |
+          docker buildx build --file deploy/docker/Dockerfile.gateway .
+          docker buildx build --file deploy/docker/Dockerfile.operator .
+
+      - name: Validate Dockerfile build (Odin engine)
+        run: docker buildx build --file deploy/docker/Dockerfile.engine .

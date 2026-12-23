@@ -1,5 +1,7 @@
 # Kiba
 
+[![CI](https://github.com/rvcas/kiba/actions/workflows/ci.yml/badge.svg)](https://github.com/rvcas/kiba/actions/workflows/ci.yml)
+
 > **Ultra-fast, schema-less, data-oriented OLAP database for observability.**
 
 Kiba is a purpose-built analytical database for high-cardinality, high-throughput observability data (logs, traces, events, metrics). Its core storage and execution engine is written in **Odin** with zero third-party dependencies, built around data-oriented design (DoD), Struct-of-Arrays (SoA) memory layouts, SIMD-friendly columnar execution, and a custom native segment format.
