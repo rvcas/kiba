@@ -3,24 +3,51 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "core:time"
 import "batch"
 import "bench"
+import "kql"
 import "query"
+import "shard"
 import "storage"
 
 main :: proc() {
-	if len(os.args) >= 2 && (os.args[1] == "bench" || os.args[1] == "bench-shard") {
+	if len(os.args) >= 2 && (os.args[1] == "bench" || os.args[1] == "bench-shard" || os.args[1] == "bench-kql") {
 		rows := u32(1_000_000)
 		if len(os.args) >= 3 {
 			if parsed, ok := strconv.parse_u64(os.args[2]); ok && parsed > 0 {
 				rows = u32(parsed)
 			}
 		}
-		if os.args[1] == "bench-shard" {
-			bench.run_shard_benchmark(rows)
-		} else {
-			bench.run_kseg_benchmark(rows)
+		switch os.args[1] {
+		case "bench-shard": bench.run_shard_benchmark(rows)
+		case "bench-kql":   bench.run_kql_benchmark(rows)
+		case:               bench.run_kseg_benchmark(rows)
 		}
+		return
+	}
+
+	if len(os.args) >= 4 && os.args[1] == "query" {
+		shard_dir := os.args[2]
+		dsl := os.args[3]
+		s, _, ok := shard.shard_open(shard_dir, shard.shard_options_default())
+		if !ok {
+			fmt.eprintfln("failed to open shard at %s", shard_dir)
+			os.exit(1)
+		}
+		defer shard.shard_close(&s)
+
+		now_ns := time.time_to_unix_nano(time.now())
+		res, emsg, qok := kql.execute_dsl(&s, dsl, now_ns)
+		if !qok {
+			fmt.eprintfln("query error: %s", emsg)
+			os.exit(1)
+		}
+		defer kql.query_result_destroy(&res)
+
+		out := kql.query_result_format_table(&res)
+		defer delete(out)
+		fmt.print(out)
 		return
 	}
 

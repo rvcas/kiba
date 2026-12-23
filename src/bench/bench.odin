@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:time"
 import "../batch"
+import "../kql"
 import "../query"
 import "../shard"
 import "../storage"
@@ -493,4 +494,204 @@ run_shard_benchmark :: proc(row_count: u32 = 1_000_000) {
 		f64(st_l1.total_segment_bytes) / (1024 * 1024),
 		f64(raw_total_bytes) / f64(st_l1.total_segment_bytes),
 	)
+}
+
+// run_kql_benchmark benchmarks Kiba's #soa AST -> KPLN v1 compiler and vectorized KPLN
+// executor (POPCNT filter counts, IEEE-754 p99 + rate() group-by, and trace lookup) over 1M mmap'd rows.
+run_kql_benchmark :: proc(row_count: u32 = 1_000_000) {
+	n := int(row_count)
+	fmt.printfln("=== Kiba KQL / KPLN v1 Benchmark (%d mmap'd observability events) ===", n)
+
+	tmp_dir, derr := os.make_directory_temp("", "kiba-bench-kql-*", context.allocator)
+	assert(derr == nil, "make_directory_temp failed")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	hosts: [64]string
+	for i := 0; i < 64; i += 1 {
+		hosts[i] = fmt.aprintf("prod-node-%03d", i + 1)
+	}
+	defer {
+		for h in hosts { delete(h) }
+	}
+
+	src := batch.batch_init(row_count, n * 128)
+	defer batch.batch_destroy(&src)
+	pb := batch.payload_builder_init(256)
+	defer batch.payload_builder_destroy(&pb)
+
+	rng := Rng{state = 0x2026_4b49_4241_0003}
+	cur_ts: i64 = 1_735_000_000_000_000_000
+	needle_row := n * 7 / 10
+	needle_trace: [16]u8
+
+	for i := 0; i < n; i += 1 {
+		r1 := rng_next(&rng)
+		r2 := rng_next(&rng)
+		cur_ts += i64(100_000 + (r1 & 0xFFFFF))
+
+		svc := SERVICES[r1 & 7]
+		reg := REGIONS[(r1 >> 3) & 3]
+		status := STATUSES[int((r1 >> 16) % u64(len(STATUSES)))]
+		lat_ms: i64
+		sev: u8
+		if (r2 & 15) == 0 {
+			lat_ms = i64(260 + ((r2 >> 4) & 1023))
+			sev = 21 if status >= 500 else 17
+		} else {
+			lat_ms = i64(5 + ((r2 >> 4) & 63))
+			sev = 9
+		}
+		tid := transmute([16]u8)[2]u64{r1 ~ 0xA5A5_5A5A_1234_5678, r2 ~ u64(i + 1)}
+		if i == needle_row {
+			needle_trace = tid
+		}
+
+		batch.payload_builder_reset(&pb)
+		batch.payload_put_str(&pb, "service", svc)
+		batch.payload_put_str(&pb, "region", reg)
+		batch.payload_put_str(&pb, "host", hosts[(r1 >> 7) & 63])
+		batch.payload_put_i64(&pb, "http.status", status)
+		batch.payload_put_i64(&pb, "latency_ms", lat_ms)
+		batch.payload_put_bool(&pb, "is_canary", (r2 & 63) == 0)
+
+		_ = batch.batch_append(
+			&src,
+			batch.Event_Envelope{
+				timestamp_ns = cur_ts,
+				shard_key    = r1 & 0xFFFF,
+				kind         = .Span if (r1 & 1) == 0 else .Log,
+				severity     = sev,
+				trace_id     = tid,
+			},
+			batch.payload_builder_bytes(&pb),
+		)
+	}
+
+	opts := shard.shard_options_default()
+	opts.memtable_max_rows = 131_072
+	opts.memtable_max_payload_bytes = 64 * 1024 * 1024
+	opts.sync_mode = .None
+	opts.verify_on_open = false
+
+	s, _, ok := shard.shard_open(tmp_dir, opts)
+	assert(ok, "shard_open failed")
+	defer shard.shard_close(&s)
+	assert(shard.shard_append_batch(&s, &src), "append failed")
+	assert(shard.shard_flush(&s), "flush failed")
+
+	st := shard.shard_stats(&s)
+	span_ts := st.max_ts_ns - st.min_ts_ns
+
+	// 1. DSL -> KPLN v1 compilation latency.
+	dsl_q1 := fmt.aprintf(
+		`@[%d..%d] | kind == span && sev >= warn && service == "checkout" && latency_ms > 250`,
+		st.min_ts_ns + span_ts / 4,
+		st.min_ts_ns + (span_ts * 3) / 8,
+	)
+	defer delete(dsl_q1)
+
+	t_comp := time.tick_now()
+	plan_q1: [dynamic]u8
+	for iter in 0 ..< 1000 {
+		pb_tmp, emsg, cok := kql.compile_dsl_to_plan(dsl_q1, st.max_ts_ns)
+		assert(cok, emsg)
+		if iter == 999 {
+			plan_q1 = pb_tmp
+		} else {
+			delete(pb_tmp)
+		}
+	}
+	defer delete(plan_q1)
+	comp_us := (time.duration_seconds(time.tick_since(t_comp)) / 1000.0) * 1e6
+	fmt.printfln("1. DSL -> KPLN compile:   %7.2f us | plan_size=%d bytes", comp_us, len(plan_q1))
+
+	// 2. KPLN Q1: 12.5% window + 4 predicates via L1 bitmask + POPCNT.
+	r0, ok0 := kql.execute_plan(&s, plan_q1[:])
+	assert(ok0, "Q1 failed")
+	kql.query_result_destroy(&r0)
+
+	t_q1 := time.tick_now()
+	q1_res: kql.Query_Result
+	for iter in 0 ..< 5 {
+		r_tmp, rok := kql.execute_plan(&s, plan_q1[:])
+		assert(rok, "Q1 failed")
+		if iter == 4 { q1_res = r_tmp } else { kql.query_result_destroy(&r_tmp) }
+	}
+	defer kql.query_result_destroy(&q1_res)
+	q1_sec := time.duration_seconds(time.tick_since(t_q1)) / 5.0
+	fmt.printfln(
+		"2. KPLN Q1 (POPCNT cnt):  %7.3f ms | %6.1f M rows/s | matched=%d | segs=%d/%d | grans=%d/%d",
+		q1_sec * 1000.0,
+		f64(n) / q1_sec / 1e6,
+		q1_res.matched_rows,
+		q1_res.stats.segments_scanned,
+		q1_res.stats.segments_total,
+		q1_res.stats.granules_scanned,
+		q1_res.stats.granules_total,
+	)
+
+	// 3. KPLN Q2: Trace lookup -> formatted rows via bloom pruning + sort(ts) | take(10).
+	hex_buf: [32]u8
+	hex_chars := "0123456789abcdef"
+	for by, bi in needle_trace {
+		hex_buf[bi*2] = hex_chars[by >> 4]
+		hex_buf[bi*2+1] = hex_chars[by & 0x0F]
+	}
+	dsl_q2 := fmt.aprintf(`@all | trace == %s | sort(ts, asc) | take(10)`, string(hex_buf[:]))
+	defer delete(dsl_q2)
+	plan_q2, emsg2, cok2 := kql.compile_dsl_to_plan(dsl_q2, st.max_ts_ns)
+	assert(cok2, emsg2)
+	defer delete(plan_q2)
+
+	r2_warm, _ := kql.execute_plan(&s, plan_q2[:])
+	kql.query_result_destroy(&r2_warm)
+
+	t_q2 := time.tick_now()
+	q2_res: kql.Query_Result
+	for iter in 0 ..< 20 {
+		r_tmp, rok := kql.execute_plan(&s, plan_q2[:])
+		assert(rok, "Q2 failed")
+		if iter == 19 { q2_res = r_tmp } else { kql.query_result_destroy(&r_tmp) }
+	}
+	defer kql.query_result_destroy(&q2_res)
+	q2_us := (time.duration_seconds(time.tick_since(t_q2)) / 20.0) * 1e6
+	fmt.printfln(
+		"3. KPLN Q2 (trace rows):  %7.1f us | rows=%d | grans=%d/%d scanned (%.1f%% pruned)",
+		q2_us,
+		len(q2_res.event_rows),
+		q2_res.stats.granules_scanned,
+		q2_res.stats.granules_total,
+		f64(q2_res.stats.granules_pruned) * 100.0 / f64(q2_res.stats.granules_total),
+	)
+
+	// 4. KPLN Q3: Full 1M-row group(service) -> count(), avg(latency_ms), p99(latency_ms), rate(http.status >= 500) | top(5, p99).
+	dsl_q3 := `@all | by(service) -> count(), avg(latency_ms) as avg_lat, p99(latency_ms) as p99, rate(http.status >= 500) as err_pct | top(5, p99)`
+	plan_q3, emsg3, cok3 := kql.compile_dsl_to_plan(dsl_q3, st.max_ts_ns)
+	assert(cok3, emsg3)
+	defer delete(plan_q3)
+
+	r3_warm, _ := kql.execute_plan(&s, plan_q3[:])
+	kql.query_result_destroy(&r3_warm)
+
+	t_q3 := time.tick_now()
+	q3_res: kql.Query_Result
+	for iter in 0 ..< 3 {
+		r_tmp, rok := kql.execute_plan(&s, plan_q3[:])
+		assert(rok, "Q3 failed")
+		if iter == 2 { q3_res = r_tmp } else { kql.query_result_destroy(&r_tmp) }
+	}
+	defer kql.query_result_destroy(&q3_res)
+	q3_sec := time.duration_seconds(time.tick_since(t_q3)) / 3.0
+	fmt.printfln(
+		"4. KPLN Q3 (1M p99+rate): %7.3f ms | %6.1f M rows/s | top=%d groups",
+		q3_sec * 1000.0,
+		f64(n) / q3_sec / 1e6,
+		len(q3_res.agg_rows),
+	)
+	tbl := kql.query_result_format_table(&q3_res)
+	defer delete(tbl)
+	fmt.print(tbl)
 }

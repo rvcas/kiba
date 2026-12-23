@@ -21,17 +21,20 @@ kiba/
 │   ├── main.odin
 │   ├── batch/       # SoA Event_Batch & zero-alloc binary KV payload codec
 │   ├── storage/     # .kseg v1 format, SIMD-BP256 codecs, SBBF bloom, dynamic shredder & zero-copy reader
-│   ├── query/       # Granule-pruning vectorized scanner & dict-indexed group-by
+│   ├── query/       # Low-level granule-pruning scanner & dict-indexed group-by
 │   ├── shard/       # Durable WAL, hot SoA memtable, POSIX mmap segments, L0->L1 compaction & O(1) TTL
-│   └── bench/       # 1M-row .kseg & on-disk multi-segment shard benchmark harness
+│   ├── kql/         # Zig-style #soa lexer/AST, KPLN v1 binary query IR, IEEE-754 log sketch & executor
+│   └── bench/       # 1M-row .kseg, on-disk shard & KQL/KPLN benchmark harness
 ├── cmd/             # Go service entrypoints (kiba-gateway)
 ├── internal/        # Go services internals (consistent shard routing)
+├── pkg/
+│   └── kplan/       # Zero-dependency Go SDK builder for canonical KPLN v1 binary plans
 ├── deploy/
 │   ├── helm/kiba/   # Helm chart for Kubernetes self-hosting
 │   └── operator/    # Kubernetes operator design & CRDs
 ├── docs/
 │   └── ARCHITECTURE.md
-├── go.mod           # Go module (stdlib-only services layer)
+├── go.mod           # Go module (stdlib-only services & SDK layer)
 ├── ols.json         # Odin Language Server config
 └── Justfile         # Task orchestration (no Makefiles)
 ```
@@ -55,6 +58,9 @@ just bench
 
 # Run the durable on-disk WAL + mmap multi-segment shard benchmark
 just bench-shard
+
+# Run the KQL / KPLN v1 query engine benchmark
+just bench-kql
 
 # Run the Odin engine smoke entrypoint
 just run-engine

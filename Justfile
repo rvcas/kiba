@@ -68,6 +68,10 @@ bench rows="1000000": build-engine-release
 bench-shard rows="1000000": build-engine-release
     ./{{engine_bin}} bench-shard {{rows}}
 
+# Run the KQL / KPLN v1 query engine benchmark (default: 1,000,000 rows)
+bench-kql rows="1000000": build-engine-release
+    ./{{engine_bin}} bench-kql {{rows}}
+
 # Remove build artifacts
 clean:
     rm -rf {{bin_dir}}
