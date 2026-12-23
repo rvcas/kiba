@@ -1056,6 +1056,19 @@ execute_plan :: proc(
 	res: Query_Result,
 	ok: bool,
 ) {
+	return execute_plan_ex(s, plan_bytes, nil, allocator)
+}
+
+@(private)
+execute_plan_ex :: proc(
+	s: ^shard.Shard,
+	plan_bytes: []u8,
+	wire_out: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (
+	res: Query_Result,
+	ok: bool,
+) {
 	p, pok := plan_open(plan_bytes)
 	if !pok {
 		return {}, false
@@ -1546,6 +1559,37 @@ execute_plan :: proc(
 				}
 			}
 		}
+	}
+
+	// 2b. If executing for distributed scatter-gather wire response, emit lossless un-finalized partials directly.
+	if wire_out != nil {
+		if mode == .Rows && i16(p.header.sort_col_idx) == -2 {
+			if p.header.sort_desc != 0 {
+				slice.sort_by_cmp(rows_out[:], proc(a, b: Event_Result_Row) -> slice.Ordering {
+					if a.env.timestamp_ns > b.env.timestamp_ns { return .Less }
+					if a.env.timestamp_ns < b.env.timestamp_ns { return .Greater }
+					return .Equal
+				})
+			} else {
+				slice.sort_by_cmp(rows_out[:], proc(a, b: Event_Result_Row) -> slice.Ordering {
+					if a.env.timestamp_ns < b.env.timestamp_ns { return .Less }
+					if a.env.timestamp_ns > b.env.timestamp_ns { return .Greater }
+					return .Equal
+				})
+			}
+		}
+		if mode == .Rows && row_limit > 0 && row_limit < len(rows_out) {
+			for j := row_limit; j < len(rows_out); j += 1 {
+				delete(rows_out[j].attrs_text, allocator)
+			}
+			resize(&rows_out, row_limit)
+		}
+		serialize_wire_partials(&p, res.stats, res.matched_rows, &agg_tbl, rows_out[:], wire_out)
+		for r_item in rows_out {
+			delete(r_item.attrs_text, allocator)
+		}
+		delete(rows_out)
+		return res, true
 	}
 
 	// 3. Finalize, sort, and limit results.

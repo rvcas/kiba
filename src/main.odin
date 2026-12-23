@@ -8,10 +8,43 @@ import "batch"
 import "bench"
 import "kql"
 import "query"
+import "server"
 import "shard"
 import "storage"
 
 main :: proc() {
+	if len(os.args) >= 2 && os.args[1] == "serve" {
+		addr := "127.0.0.1:9100"
+		data_dir := "./data/shard-0"
+		smode := shard.Sync_Mode.Flush
+
+		i := 2
+		for i < len(os.args) {
+			arg := os.args[i]
+			if (arg == "--addr" || arg == "-addr") && i + 1 < len(os.args) {
+				addr = os.args[i + 1]
+				i += 2
+			} else if (arg == "--dir" || arg == "-dir") && i + 1 < len(os.args) {
+				data_dir = os.args[i + 1]
+				i += 2
+			} else if (arg == "--sync" || arg == "-sync") && i + 1 < len(os.args) {
+				switch os.args[i + 1] {
+				case "none":  smode = .None
+				case "flush": smode = .Flush
+				case "batch": smode = .Batch
+				}
+				i += 2
+			} else {
+				i += 1
+			}
+		}
+
+		if !server.run_shard_server(addr, data_dir, smode) {
+			os.exit(1)
+		}
+		return
+	}
+
 	if len(os.args) >= 2 && (os.args[1] == "bench" || os.args[1] == "bench-shard" || os.args[1] == "bench-kql") {
 		rows := u32(1_000_000)
 		if len(os.args) >= 3 {

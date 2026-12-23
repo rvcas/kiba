@@ -24,9 +24,13 @@ kiba/
 │   ├── query/       # Low-level granule-pruning scanner & dict-indexed group-by
 │   ├── shard/       # Durable WAL, hot SoA memtable, POSIX mmap segments, L0->L1 compaction & O(1) TTL
 │   ├── kql/         # Zig-style #soa lexer/AST, KPLN v1 binary query IR, IEEE-754 log sketch & executor
+│   ├── server/      # Multi-connection KIBA v1 framed binary TCP shard server (`kiba-engine serve`)
 │   └── bench/       # 1M-row .kseg, on-disk shard & KQL/KPLN benchmark harness
-├── cmd/             # Go service entrypoints (kiba-gateway)
-├── internal/        # Go services internals (consistent shard routing)
+├── cmd/             # Go service entrypoints (`kiba-gateway` HTTP edge)
+├── internal/
+│   ├── shard/       # Zero-alloc Jump Consistent Hash router
+│   ├── wire/        # KIBA v1 binary TCP client, KV encoder & sparse LogSketch merger
+│   └── cluster/     # Distributed JumpHash ingest & lossless scatter-gather coordinator
 ├── pkg/
 │   └── kplan/       # Zero-dependency Go SDK builder for canonical KPLN v1 binary plans
 ├── deploy/
@@ -50,23 +54,21 @@ just
 # Build both the Odin engine and Go gateway
 just build
 
-# Run all Odin and Go tests
+# Run all Odin and Go unit tests
 just test
 
-# Run the release-optimized 1M-row .kseg v1 benchmark
+# Run the live 3-shard Go gateway <-> Odin shard cluster integration test
+just test-cluster
+
+# Run the release-optimized 1M-row benchmarks (.kseg, durable shard, KQL/KPLN)
 just bench
-
-# Run the durable on-disk WAL + mmap multi-segment shard benchmark
 just bench-shard
-
-# Run the KQL / KPLN v1 query engine benchmark
 just bench-kql
 
-# Run the Odin engine smoke entrypoint
-just run-engine
-
-# Run the Go gateway service
-just run-gateway
+# Start a local 2-shard cluster + HTTP gateway
+./bin/kiba-engine serve --addr 127.0.0.1:9100 --dir ./data/shard-0 &
+./bin/kiba-engine serve --addr 127.0.0.1:9101 --dir ./data/shard-1 &
+./bin/kiba-gateway -addr :8080 -shards 127.0.0.1:9100,127.0.0.1:9101
 ```
 
 ## Architecture
