@@ -12,6 +12,7 @@ Segment_Reader :: struct {
 
 	granules:       []Granule_Meta,
 	trace_blooms:   []Bloom_Block,
+	trigram_blooms: []Bloom_Block,
 	shard_keys:     []u64,
 	kinds:          []u8,
 	severities:     []u8,
@@ -107,6 +108,12 @@ segment_open :: proc(raw: []u8, verify_checksum := true) -> (r: Segment_Reader, 
 
 	if dir.trace_bloom_blocks_per_gran > 0 {
 		r.trace_blooms, ok = slice_view(raw, dir.trace_bloom_offset, gc * int(dir.trace_bloom_blocks_per_gran), Bloom_Block)
+		if !ok {
+			return {}, false
+		}
+	}
+	if dir.trigram_bloom_blocks_per_gran > 0 {
+		r.trigram_blooms, ok = slice_view(raw, dir.trigram_bloom_offset, gc * int(dir.trigram_bloom_blocks_per_gran), Bloom_Block)
 		if !ok {
 			return {}, false
 		}
@@ -286,6 +293,15 @@ segment_granule_trace_bloom :: #force_inline proc(r: ^Segment_Reader, gran_idx: 
 	}
 	b0 := gran_idx * bpg
 	return r.trace_blooms[b0 : b0+bpg]
+}
+
+segment_granule_trigram_bloom :: #force_inline proc(r: ^Segment_Reader, gran_idx: int) -> []Bloom_Block {
+	bpg := int(r.dir.trigram_bloom_blocks_per_gran)
+	if bpg == 0 {
+		return nil
+	}
+	b0 := gran_idx * bpg
+	return r.trigram_blooms[b0 : b0+bpg]
 }
 
 // segment_decode_ts_granule unpacks a granule's delta+bitpacked timestamps into scratch.ts_buf[:rc].

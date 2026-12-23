@@ -68,3 +68,37 @@ bloom_may_contain :: #force_inline proc(blocks: []Bloom_Block, h: u64) -> bool {
 	}
 	return true
 }
+
+// trigram_hash computes a well-mixed 64-bit hash for a 3-byte ASCII/UTF-8 trigram.
+trigram_hash :: #force_inline proc(a, b, c: u8) -> u64 {
+	return hash64_mix(u64(a) | (u64(b) << 8) | (u64(c) << 16))
+}
+
+// bloom_insert_trigrams inserts all overlapping 3-byte trigrams of s into blocks.
+// Returns true if at least one trigram was inserted (len(s) >= 3).
+bloom_insert_trigrams :: #force_inline proc(blocks: []Bloom_Block, s: string) -> bool {
+	if len(blocks) == 0 || len(s) < 3 {
+		return false
+	}
+	raw := transmute([]u8)s
+	limit := len(raw) - 2
+	for i := 0; i < limit; i += 1 {
+		bloom_insert(blocks, trigram_hash(raw[i], raw[i+1], raw[i+2]))
+	}
+	return true
+}
+
+// bloom_may_contain_trigrams returns false if any 3-byte trigram of needle is absent from blocks.
+bloom_may_contain_trigrams :: #force_inline proc(blocks: []Bloom_Block, needle: string) -> bool {
+	if len(blocks) == 0 || len(needle) < 3 {
+		return true
+	}
+	raw := transmute([]u8)needle
+	limit := len(raw) - 2
+	for i := 0; i < limit; i += 1 {
+		if !bloom_may_contain(blocks, trigram_hash(raw[i], raw[i+1], raw[i+2])) {
+			return false
+		}
+	}
+	return true
+}

@@ -8,20 +8,22 @@ import "../batch"
 
 // Write_Options configures dynamic schema-less shredding and granule sizing during flush.
 Write_Options :: struct {
-	granule_rows:       u32, // rows per granule (default 8192)
-	promote_pct:        u32, // minimum % of rows containing a key to promote it (default 10)
-	max_promoted_cols:  u32, // cap on promoted columns per segment (default 256)
-	trace_bloom_blocks: u32, // split-block bloom blocks per granule for trace_id (default 256)
-	str_bloom_blocks:   u16, // split-block bloom blocks per granule for promoted strings (default 16)
+	granule_rows:         u32, // rows per granule (default 8192)
+	promote_pct:          u32, // minimum % of rows containing a key to promote it (default 10)
+	max_promoted_cols:    u32, // cap on promoted columns per segment (default 256)
+	trace_bloom_blocks:   u32, // split-block bloom blocks per granule for trace_id (default 256)
+	trigram_bloom_blocks: u32, // split-block bloom blocks per granule for substring ~= search (default 128)
+	str_bloom_blocks:     u16, // split-block bloom blocks per granule for promoted strings (default 16)
 }
 
 write_options_default :: proc() -> Write_Options {
 	return Write_Options {
-		granule_rows       = DEFAULT_GRANULE_ROWS,
-		promote_pct        = 10,
-		max_promoted_cols  = MAX_PROMOTED_COLS,
-		trace_bloom_blocks = DEFAULT_TRACE_BLOOM_BLOCKS,
-		str_bloom_blocks   = DEFAULT_STR_BLOOM_BLOCKS,
+		granule_rows         = DEFAULT_GRANULE_ROWS,
+		promote_pct          = 10,
+		max_promoted_cols    = MAX_PROMOTED_COLS,
+		trace_bloom_blocks   = DEFAULT_TRACE_BLOOM_BLOCKS,
+		trigram_bloom_blocks = DEFAULT_TRIGRAM_BLOOM_BLOCKS,
+		str_bloom_blocks     = DEFAULT_STR_BLOOM_BLOCKS,
 	}
 }
 
@@ -120,6 +122,9 @@ segment_encode_batch :: proc(
 	}
 	if cfg.trace_bloom_blocks == 0 {
 		cfg.trace_bloom_blocks = DEFAULT_TRACE_BLOOM_BLOCKS
+	}
+	if cfg.trigram_bloom_blocks == 0 {
+		cfg.trigram_bloom_blocks = DEFAULT_TRIGRAM_BLOOM_BLOCKS
 	}
 	if cfg.str_bloom_blocks == 0 {
 		cfg.str_bloom_blocks = DEFAULT_STR_BLOOM_BLOCKS
@@ -371,6 +376,13 @@ segment_encode_batch :: proc(
 		delete(sorted_spans, allocator)
 	}
 
+	gran_rows := int(cfg.granule_rows)
+	gran_count := (n + gran_rows - 1) / gran_rows
+	tri_bpg := int(cfg.trigram_bloom_blocks)
+	trigram_blooms := make([]Bloom_Block, gran_count * tri_bpg, allocator)
+	defer delete(trigram_blooms, allocator)
+	any_trigrams := false
+
 	// Pass 2: Materialize promoted SoA columns and sparse tail lane.
 	sparse_offsets := make([]u32, n+1, allocator)
 	sparse_data := make([dynamic]u8, 0, max(64, int(raw_payload_bytes)/16), allocator)
@@ -425,6 +437,12 @@ segment_encode_batch :: proc(
 				}
 			}
 
+			if f.value.type == .String && tri_bpg > 0 && len(f.value.str_val) >= 3 {
+				g := row / gran_rows
+				if bloom_insert_trigrams(trigram_blooms[g*tri_bpg : (g+1)*tri_bpg], f.value.str_val) {
+					any_trigrams = true
+				}
+			}
 			if !has_sparse {
 				batch.payload_builder_reset(&sparse_pb)
 				has_sparse = true
@@ -449,9 +467,6 @@ segment_encode_batch :: proc(
 	}
 
 	// 4. Encode granule metadata, SIMD delta+bitpacked timestamps, and trace_id bloom filters.
-	gran_rows := int(cfg.granule_rows)
-	gran_count := (n + gran_rows - 1) / gran_rows
-
 	gran_metas := make([]Granule_Meta, gran_count, allocator)
 	defer delete(gran_metas, allocator)
 
@@ -688,6 +703,10 @@ segment_encode_batch :: proc(
 				r1 := min(n, r0 + gran_rows)
 				rc := r1 - r0
 				g_bloom := blooms[g*int(bpg):(g+1)*int(bpg)]
+				g_tri: []Bloom_Block
+				if tri_bpg > 0 {
+					g_tri = trigram_blooms[g*tri_bpg : (g+1)*tri_bpg]
+				}
 				all_pres := bitset_all_set(c.presence, r0, rc)
 
 				if use_seen {
@@ -713,13 +732,32 @@ segment_encode_batch :: proc(
 							bit := u32(bits.count_trailing_zeros(w))
 							did := u32(sw * 64) + bit
 							bloom_insert(g_bloom, hash64_mix(u64(did)))
+							if len(g_tri) > 0 {
+								s0 := c.dict_offsets[did]
+								s1 := c.dict_offsets[did+1]
+								if s1 - s0 >= 3 {
+									if bloom_insert_trigrams(g_tri, string(c.dict_bytes[s0:s1])) {
+										any_trigrams = true
+									}
+								}
+							}
 							w &= w - 1
 						}
 					}
 				} else {
 					for r := r0; r < r1; r += 1 {
 						if all_pres || bitset_get(c.presence, r) {
-							bloom_insert(g_bloom, hash64_mix(u64(c.str_dict_ids[r])))
+							did := c.str_dict_ids[r]
+							bloom_insert(g_bloom, hash64_mix(u64(did)))
+							if len(g_tri) > 0 {
+								s0 := c.dict_offsets[did]
+								s1 := c.dict_offsets[did+1]
+								if s1 - s0 >= 3 {
+									if bloom_insert_trigrams(g_tri, string(c.dict_bytes[s0:s1])) {
+										any_trigrams = true
+									}
+								}
+							}
 						}
 					}
 				}
@@ -747,7 +785,11 @@ segment_encode_batch :: proc(
 		col_descs[ci] = desc
 	}
 
-	// 6. Write sparse tail lane, column descriptors, key names, and Envelope_Directory.
+	// 6. Write per-granule trigram blooms, sparse tail lane, column descriptors, key names, and Envelope_Directory.
+	if any_trigrams && tri_bpg > 0 {
+		dir.trigram_bloom_blocks_per_gran = u32(tri_bpg)
+		dir.trigram_bloom_offset = append_slice_aligned(&out_bytes, trigram_blooms, 64)
+	}
 	dir.sparse_offsets_offset = append_slice_aligned(&out_bytes, sparse_offsets, 64)
 	dir.sparse_data_offset = append_slice_aligned(&out_bytes, sparse_data[:], 64)
 	dir.sparse_data_len = u64(len(sparse_data))

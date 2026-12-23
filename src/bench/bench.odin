@@ -556,6 +556,9 @@ run_kql_benchmark :: proc(row_count: u32 = 1_000_000) {
 		batch.payload_put_i64(&pb, "http.status", status)
 		batch.payload_put_i64(&pb, "latency_ms", lat_ms)
 		batch.payload_put_bool(&pb, "is_canary", (r2 & 63) == 0)
+		if i == needle_row {
+			batch.payload_put_str(&pb, "err_msg", "ECONNREFUSED deadlock-shard-7 timeout")
+		}
 
 		_ = batch.batch_append(
 			&src,
@@ -694,4 +697,31 @@ run_kql_benchmark :: proc(row_count: u32 = 1_000_000) {
 	tbl := kql.query_result_format_table(&q3_res)
 	defer delete(tbl)
 	fmt.print(tbl)
+
+	// 5. KPLN Q4: Rare substring log search via per-granule trigram Split-Block Bloom pruning!
+	dsl_q4 := `@all | err_msg ~= "deadlock-shard-7" | take(10)`
+	plan_q4, emsg4, cok4 := kql.compile_dsl_to_plan(dsl_q4, st.max_ts_ns)
+	assert(cok4, emsg4)
+	defer delete(plan_q4)
+
+	r4_warm, _ := kql.execute_plan(&s, plan_q4[:])
+	kql.query_result_destroy(&r4_warm)
+
+	t_q4 := time.tick_now()
+	q4_res: kql.Query_Result
+	for iter in 0 ..< 20 {
+		r_tmp, rok := kql.execute_plan(&s, plan_q4[:])
+		assert(rok, "Q4 failed")
+		if iter == 19 { q4_res = r_tmp } else { kql.query_result_destroy(&r_tmp) }
+	}
+	defer kql.query_result_destroy(&q4_res)
+	q4_us := (time.duration_seconds(time.tick_since(t_q4)) / 20.0) * 1e6
+	fmt.printfln(
+		"5. KPLN Q4 (trigram ~=):  %7.1f us | rows=%d | grans=%d/%d scanned (%.1f%% pruned)",
+		q4_us,
+		len(q4_res.event_rows),
+		q4_res.stats.granules_scanned,
+		q4_res.stats.granules_total,
+		f64(q4_res.stats.granules_pruned) * 100.0 / f64(q4_res.stats.granules_total),
+	)
 }

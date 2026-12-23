@@ -211,57 +211,53 @@ func newHTTPHandler(coord *cluster.Coordinator, reg *metrics.Registry) http.Hand
 		writeJSON(w, http.StatusOK, res)
 	})
 
-	// POST /v1/logs accepts OpenTelemetry OTLP/HTTP JSON ExportLogsServiceRequest batches.
-	mux.HandleFunc("POST /v1/logs", func(w http.ResponseWriter, r *http.Request) {
-		body, err := readRequestBody(r, 64<<20)
-		if err != nil {
-			reg.RecordIngest("otlp_logs", 0, err)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		events, err := otlp.DecodeLogs(body)
-		if err != nil {
-			reg.RecordIngest("otlp_logs", 0, err)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		if len(events) > 0 {
-			res, err := coord.Ingest(events)
+	handleOTLP := func(
+		protocol string,
+		decodeJSON func([]byte) ([]wire.IngestEvent, error),
+		decodeProto func([]byte) ([]wire.IngestEvent, error),
+	) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			isProto := otlp.IsProtobufContentType(r.Header.Get("Content-Type"))
+			body, err := readRequestBody(r, 64<<20)
 			if err != nil {
-				reg.RecordIngest("otlp_logs", 0, err)
-				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				reg.RecordIngest(protocol, 0, err)
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
-			reg.RecordIngest("otlp_logs", res.TotalWritten, nil)
+			var events []wire.IngestEvent
+			if isProto {
+				events, err = decodeProto(body)
+			} else {
+				events, err = decodeJSON(body)
+			}
+			if err != nil {
+				reg.RecordIngest(protocol, 0, err)
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			if len(events) > 0 {
+				res, err := coord.Ingest(events)
+				if err != nil {
+					reg.RecordIngest(protocol, 0, err)
+					writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+					return
+				}
+				reg.RecordIngest(protocol, res.TotalWritten, nil)
+			}
+			if isProto {
+				// Empty Export*ServiceResponse protobuf message (0 bytes = full success).
+				w.Header().Set("Content-Type", "application/x-protobuf")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"partialSuccess": map[string]any{}})
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"partialSuccess": map[string]any{}})
-	})
+	}
 
-	// POST /v1/traces accepts OpenTelemetry OTLP/HTTP JSON ExportTraceServiceRequest batches.
-	mux.HandleFunc("POST /v1/traces", func(w http.ResponseWriter, r *http.Request) {
-		body, err := readRequestBody(r, 64<<20)
-		if err != nil {
-			reg.RecordIngest("otlp_traces", 0, err)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		events, err := otlp.DecodeTraces(body)
-		if err != nil {
-			reg.RecordIngest("otlp_traces", 0, err)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		if len(events) > 0 {
-			res, err := coord.Ingest(events)
-			if err != nil {
-				reg.RecordIngest("otlp_traces", 0, err)
-				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-				return
-			}
-			reg.RecordIngest("otlp_traces", res.TotalWritten, nil)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"partialSuccess": map[string]any{}})
-	})
+	// OpenTelemetry OTLP/HTTP endpoints supporting both application/x-protobuf and application/json (+ gzip).
+	mux.HandleFunc("POST /v1/logs", handleOTLP("otlp_logs", otlp.DecodeLogs, otlp.DecodeLogsProto))
+	mux.HandleFunc("POST /v1/traces", handleOTLP("otlp_traces", otlp.DecodeTraces, otlp.DecodeTracesProto))
+	mux.HandleFunc("POST /v1/metrics", handleOTLP("otlp_metrics", otlp.DecodeMetrics, otlp.DecodeMetricsProto))
 
 	// POST /v1/query accepts raw KQL DSL (text/plain) or {"dsl":"...", "now_ns":...}.
 	mux.HandleFunc("POST /v1/query", func(w http.ResponseWriter, r *http.Request) {

@@ -198,21 +198,57 @@ curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/traces" \
     }]
   }' >/dev/null
 
+curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/metrics" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "resourceMetrics": [{
+      "resource": {
+        "attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]
+      },
+      "scopeMetrics": [{
+        "metrics": [{
+          "name": "http.server.duration",
+          "unit": "ms",
+          "histogram": {
+            "dataPoints": [{
+              "timeUnixNano": "1735000004000000000",
+              "count": "2",
+              "sum": 500.0,
+              "min": 200.0,
+              "max": 300.0
+            }]
+          }
+        }]
+      }]
+    }]
+  }' >/dev/null
+
 echo "--> Flushing memtables to immutable .kseg segments on persistent PVCs..."
 curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/admin/flush" >/dev/null
 
-echo "--> Running distributed KQL query across 2 shards..."
+echo "--> Running distributed KQL queries (trigram ~= logs, traces, and OTLP metrics) across 2 shards..."
 qres=$(curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/query" \
   -H "Content-Type: application/json" \
   -d '{"dsl": "@all | service == \"checkout\" && sev >= error | by(service) -> count(), avg(latency_ms)", "now_ns": 1735000100000000000}')
 echo "    Query response: $qres"
 echo "$qres" | jq -e '.matched_rows == 2 and .shards_queried == 2 and .agg_rows[0].group_keys[0] == "checkout"' >/dev/null
 
+qtri=$(curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/query" \
+  -H "Content-Type: application/json" \
+  -d '{"dsl": "@all | body ~= \"gateway timeout\" | take(5)", "now_ns": 1735000100000000000}')
+echo "$qtri" | jq -e '.matched_rows == 1 and (.rows | length) == 1' >/dev/null
+
+qmet=$(curl -fsS -X POST "http://127.0.0.1:${LOCAL_PORT}/v1/query" \
+  -H "Content-Type: application/json" \
+  -d '{"dsl": "@all | kind == metric && metric.name == \"http.server.duration\" | by(service) -> avg(value)", "now_ns": 1735000100000000000}')
+echo "$qmet" | jq -e '.matched_rows == 1 and .agg_rows[0].values[0] == 250' >/dev/null
+
 echo "--> Scraping Prometheus GET /metrics..."
 metrics=$(curl -fsS "http://127.0.0.1:${LOCAL_PORT}/metrics")
 grep -q 'kiba_gateway_ingest_events_total{protocol="otlp_logs"} 2' <<<"$metrics"
 grep -q 'kiba_gateway_ingest_events_total{protocol="otlp_traces"} 1' <<<"$metrics"
-grep -q 'kiba_gateway_queries_total{type="dsl"} 1' <<<"$metrics"
+grep -q 'kiba_gateway_ingest_events_total{protocol="otlp_metrics"} 1' <<<"$metrics"
+grep -q 'kiba_gateway_queries_total{type="dsl"} 3' <<<"$metrics"
 shard_up_count=$(grep -c '^kiba_shard_up{.*"} 1$' <<<"$metrics")
 if [ "$shard_up_count" -ne 2 ]; then
   echo "ERROR: expected 2 kiba_shard_up==1 metrics, got ${shard_up_count}" >&2

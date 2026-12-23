@@ -16,21 +16,23 @@ const ContentType = "text/plain; version=0.0.4; charset=utf-8"
 
 // Registry tracks lock-free atomic counters for ingest and query traffic.
 type Registry struct {
-	ingestKibaEvents  atomic.Uint64
-	ingestOTLPLogs    atomic.Uint64
-	ingestOTLPTraces  atomic.Uint64
-	ingestKibaErrors  atomic.Uint64
-	ingestOTLPLogErr  atomic.Uint64
-	ingestOTLPTrErr   atomic.Uint64
+	ingestKibaEvents   atomic.Uint64
+	ingestOTLPLogs     atomic.Uint64
+	ingestOTLPTraces   atomic.Uint64
+	ingestOTLPMetrics  atomic.Uint64
+	ingestKibaErrors   atomic.Uint64
+	ingestOTLPLogErr   atomic.Uint64
+	ingestOTLPTrErr    atomic.Uint64
+	ingestOTLPMetErr   atomic.Uint64
 
-	queriesDSL        atomic.Uint64
-	queriesPlan       atomic.Uint64
-	queryDSLErrors    atomic.Uint64
-	queryPlanErrors   atomic.Uint64
-	queryDurationNS   atomic.Uint64
-	queryMatchedRows  atomic.Uint64
-	granulesPruned    atomic.Uint64
-	granulesScanned   atomic.Uint64
+	queriesDSL         atomic.Uint64
+	queriesPlan        atomic.Uint64
+	queryDSLErrors     atomic.Uint64
+	queryPlanErrors    atomic.Uint64
+	queryDurationNS    atomic.Uint64
+	queryMatchedRows   atomic.Uint64
+	granulesPruned     atomic.Uint64
+	granulesScanned    atomic.Uint64
 }
 
 func NewRegistry() *Registry {
@@ -47,6 +49,8 @@ func (r *Registry) RecordIngest(protocol string, events uint64, err error) {
 			r.ingestOTLPLogErr.Add(1)
 		case "otlp_traces":
 			r.ingestOTLPTrErr.Add(1)
+		case "otlp_metrics":
+			r.ingestOTLPMetErr.Add(1)
 		default:
 			r.ingestKibaErrors.Add(1)
 		}
@@ -57,6 +61,8 @@ func (r *Registry) RecordIngest(protocol string, events uint64, err error) {
 		r.ingestOTLPLogs.Add(events)
 	case "otlp_traces":
 		r.ingestOTLPTraces.Add(events)
+	case "otlp_metrics":
+		r.ingestOTLPMetrics.Add(events)
 	default:
 		r.ingestKibaEvents.Add(events)
 	}
@@ -104,12 +110,14 @@ func (r *Registry) WritePrometheus(w io.Writer, shards []wire.ShardHealth) {
 	fmt.Fprintf(&b, "kiba_gateway_ingest_events_total{protocol=\"kiba\"} %d\n", r.ingestKibaEvents.Load())
 	fmt.Fprintf(&b, "kiba_gateway_ingest_events_total{protocol=\"otlp_logs\"} %d\n", r.ingestOTLPLogs.Load())
 	fmt.Fprintf(&b, "kiba_gateway_ingest_events_total{protocol=\"otlp_traces\"} %d\n", r.ingestOTLPTraces.Load())
+	fmt.Fprintf(&b, "kiba_gateway_ingest_events_total{protocol=\"otlp_metrics\"} %d\n", r.ingestOTLPMetrics.Load())
 
 	b.WriteString("# HELP kiba_gateway_ingest_errors_total Total failed ingest requests by protocol.\n")
 	b.WriteString("# TYPE kiba_gateway_ingest_errors_total counter\n")
 	fmt.Fprintf(&b, "kiba_gateway_ingest_errors_total{protocol=\"kiba\"} %d\n", r.ingestKibaErrors.Load())
 	fmt.Fprintf(&b, "kiba_gateway_ingest_errors_total{protocol=\"otlp_logs\"} %d\n", r.ingestOTLPLogErr.Load())
 	fmt.Fprintf(&b, "kiba_gateway_ingest_errors_total{protocol=\"otlp_traces\"} %d\n", r.ingestOTLPTrErr.Load())
+	fmt.Fprintf(&b, "kiba_gateway_ingest_errors_total{protocol=\"otlp_metrics\"} %d\n", r.ingestOTLPMetErr.Load())
 
 	dslCount := r.queriesDSL.Load()
 	planCount := r.queriesPlan.Load()

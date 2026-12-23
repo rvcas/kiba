@@ -188,3 +188,91 @@ test_kql_end_to_end_on_durable_shard :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.event_rows[0].env.timestamp_ns, base_ts + 33 * 1_000_000_000)
 	}
 }
+
+@(test)
+test_trigram_bloom_pruning_on_promoted_and_sparse_logs :: proc(t: ^testing.T) {
+	tmp_dir, derr := os.make_directory_temp("", "kiba-trigram-test-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp must succeed")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	opts := shard.shard_options_default()
+	opts.memtable_max_rows = 512
+	opts.sync_mode = .None
+	opts.write_opts.granule_rows = 16
+	opts.write_opts.promote_pct = 20
+
+	s, _, ok := shard.shard_open(tmp_dir, opts)
+	testing.expect(t, ok, "shard_open must succeed")
+	defer shard.shard_close(&s)
+
+	pb := batch.payload_builder_init()
+	defer batch.payload_builder_destroy(&pb)
+
+	base_ts: i64 = 1_735_000_000_000_000_000
+	// 320 rows -> 20 granules of 16 rows each, flushed into 1 immutable .kseg segment.
+	for i := 0; i < 320; i += 1 {
+		batch.payload_builder_reset(&pb)
+		batch.payload_put_str(&pb, "service", "checkout" if (i % 2 == 0) else "payments")
+		if i == 217 {
+			batch.payload_put_str(&pb, "body", "tx aborted: fatal-deadlock-9x on primary")
+		} else {
+			batch.payload_put_str(&pb, "body", "request completed ok" if (i % 3 == 0) else "cache hit served")
+		}
+		if i == 85 {
+			batch.payload_put_str(&pb, "err_detail", "socket dial ECONNREFUSED-pool7")
+		}
+		testing.expect(
+			t,
+			shard.shard_append(
+				&s,
+				batch.Event_Envelope{
+					timestamp_ns = base_ts + i64(i) * 1_000_000_000,
+					shard_key    = u64(i),
+					kind         = .Log,
+					severity     = u8(17 if (i == 217 || i == 85) else 9),
+				},
+				batch.payload_builder_bytes(&pb),
+			),
+			"shard_append must succeed",
+		)
+	}
+	testing.expect(t, shard.shard_flush(&s), "shard_flush must succeed")
+
+	now_ns := base_ts + 400 * 1_000_000_000
+
+	// 1. Promoted string column ~= search must prune >= 90% of granules via trigram SBBF!
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | body ~= "deadlock-9x" | take(5)`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+
+		testing.expect_value(t, len(res.event_rows), 1)
+		testing.expect_value(t, res.event_rows[0].env.timestamp_ns, base_ts + 217 * 1_000_000_000)
+		testing.expect(t, res.stats.granules_pruned >= 18, "expected trigram bloom to prune >= 18/20 granules on promoted body")
+	}
+
+	// 2. Unpromoted sparse tail ~= search must ALSO prune >= 90% of granules via trigram SBBF!
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | err_detail ~= "ECONNREFUSED-pool7" | take(5)`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+
+		testing.expect_value(t, len(res.event_rows), 1)
+		testing.expect_value(t, res.event_rows[0].env.timestamp_ns, base_ts + 85 * 1_000_000_000)
+		testing.expect(t, res.stats.granules_pruned >= 18, "expected trigram bloom to prune >= 18/20 granules on sparse err_detail")
+	}
+
+	// 3. Absent substring on promoted column must prune the ENTIRE segment in O(1) via dictionary check!
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | body ~= "never-occurs-anywhere" | take(5)`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+
+		testing.expect_value(t, len(res.event_rows), 0)
+		testing.expect_value(t, res.stats.segments_pruned, u32(1))
+		testing.expect_value(t, res.stats.granules_scanned, u32(0))
+	}
+}

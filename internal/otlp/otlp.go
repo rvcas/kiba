@@ -312,6 +312,152 @@ func DecodeTraces(body []byte) ([]wire.IngestEvent, error) {
 	return events, nil
 }
 
+type otlpNumberDataPoint struct {
+	StartTimeUnixNano flexInt64  `json:"startTimeUnixNano"`
+	TimeUnixNano      flexInt64  `json:"timeUnixNano"`
+	AsDouble          *float64   `json:"asDouble,omitempty"`
+	AsInt             *flexInt64 `json:"asInt,omitempty"`
+	Attributes        []keyValue `json:"attributes"`
+}
+
+type otlpHistogramDataPoint struct {
+	StartTimeUnixNano flexInt64  `json:"startTimeUnixNano"`
+	TimeUnixNano      flexInt64  `json:"timeUnixNano"`
+	Count             flexInt64  `json:"count"`
+	Sum               *float64   `json:"sum,omitempty"`
+	Min               *float64   `json:"min,omitempty"`
+	Max               *float64   `json:"max,omitempty"`
+	Attributes        []keyValue `json:"attributes"`
+}
+
+type exportMetricsRequest struct {
+	ResourceMetrics []struct {
+		Resource     otlpResource `json:"resource"`
+		ScopeMetrics []struct {
+			Scope   otlpScope `json:"scope"`
+			Metrics []struct {
+				Name      string `json:"name"`
+				Unit      string `json:"unit"`
+				Gauge     *struct {
+					DataPoints []otlpNumberDataPoint `json:"dataPoints"`
+				} `json:"gauge,omitempty"`
+				Sum *struct {
+					DataPoints []otlpNumberDataPoint `json:"dataPoints"`
+				} `json:"sum,omitempty"`
+				Histogram *struct {
+					DataPoints []otlpHistogramDataPoint `json:"dataPoints"`
+				} `json:"histogram,omitempty"`
+				Summary *struct {
+					DataPoints []otlpHistogramDataPoint `json:"dataPoints"`
+				} `json:"summary,omitempty"`
+			} `json:"metrics"`
+		} `json:"scopeMetrics"`
+	} `json:"resourceMetrics"`
+}
+
+// DecodeMetrics decodes an OTLP/HTTP JSON ExportMetricsServiceRequest into Kiba KindMetric events.
+func DecodeMetrics(body []byte) ([]wire.IngestEvent, error) {
+	var req exportMetricsRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, fmt.Errorf("decode OTLP metrics JSON: %w", err)
+	}
+
+	nowNS := time.Now().UnixNano()
+	var events []wire.IngestEvent
+	var zeroTrace [16]byte
+
+	appendNumberPoints := func(dps []otlpNumberDataPoint, resAttrs map[string]any, service, scopeName, name, unit, mtype string) {
+		for _, dp := range dps {
+			attrs := newMetricAttrs(resAttrs, service, scopeName, name, unit, mtype)
+			for _, kv := range dp.Attributes {
+				if v, ok := kv.Value.toGoValue(); ok && kv.Key != "" {
+					attrs[kv.Key] = v
+				}
+			}
+			if dp.AsInt != nil {
+				attrs["value"] = int64(*dp.AsInt)
+			} else if dp.AsDouble != nil {
+				attrs["value"] = *dp.AsDouble
+			}
+			ts := int64(dp.TimeUnixNano)
+			if ts == 0 {
+				ts = int64(dp.StartTimeUnixNano)
+			}
+			if ts == 0 {
+				ts = nowNS
+			}
+			events = append(events, wire.IngestEvent{
+				TimestampNS: ts,
+				ShardKey:    deriveShardKey(attrs, zeroTrace, ts),
+				Kind:        wire.KindMetric,
+				Severity:    9,
+				Attrs:       attrs,
+			})
+		}
+	}
+
+	appendHistPoints := func(dps []otlpHistogramDataPoint, resAttrs map[string]any, service, scopeName, name, unit, mtype string) {
+		for _, dp := range dps {
+			attrs := newMetricAttrs(resAttrs, service, scopeName, name, unit, mtype)
+			for _, kv := range dp.Attributes {
+				if v, ok := kv.Value.toGoValue(); ok && kv.Key != "" {
+					attrs[kv.Key] = v
+				}
+			}
+			attrs["count"] = int64(dp.Count)
+			if dp.Sum != nil {
+				attrs["sum"] = *dp.Sum
+				if dp.Count > 0 {
+					attrs["value"] = *dp.Sum / float64(dp.Count)
+				} else {
+					attrs["value"] = *dp.Sum
+				}
+			}
+			if dp.Min != nil {
+				attrs["min"] = *dp.Min
+			}
+			if dp.Max != nil {
+				attrs["max"] = *dp.Max
+			}
+			ts := int64(dp.TimeUnixNano)
+			if ts == 0 {
+				ts = int64(dp.StartTimeUnixNano)
+			}
+			if ts == 0 {
+				ts = nowNS
+			}
+			events = append(events, wire.IngestEvent{
+				TimestampNS: ts,
+				ShardKey:    deriveShardKey(attrs, zeroTrace, ts),
+				Kind:        wire.KindMetric,
+				Severity:    9,
+				Attrs:       attrs,
+			})
+		}
+	}
+
+	for _, rm := range req.ResourceMetrics {
+		resAttrs, service := extractResourceAttrs(rm.Resource.Attributes)
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Gauge != nil {
+					appendNumberPoints(m.Gauge.DataPoints, resAttrs, service, sm.Scope.Name, m.Name, m.Unit, "gauge")
+				}
+				if m.Sum != nil {
+					appendNumberPoints(m.Sum.DataPoints, resAttrs, service, sm.Scope.Name, m.Name, m.Unit, "sum")
+				}
+				if m.Histogram != nil {
+					appendHistPoints(m.Histogram.DataPoints, resAttrs, service, sm.Scope.Name, m.Name, m.Unit, "histogram")
+				}
+				if m.Summary != nil {
+					appendHistPoints(m.Summary.DataPoints, resAttrs, service, sm.Scope.Name, m.Name, m.Unit, "summary")
+				}
+			}
+		}
+	}
+	return events, nil
+}
+
 func extractResourceAttrs(kvs []keyValue) (map[string]any, string) {
 	attrs := make(map[string]any, len(kvs)+1)
 	var service string

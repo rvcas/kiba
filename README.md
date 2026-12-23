@@ -22,7 +22,7 @@ kiba/
 ├── src/             # Core OLAP storage & query engine in Odin (zero external deps)
 │   ├── main.odin
 │   ├── batch/       # SoA Event_Batch & zero-alloc binary KV payload codec
-│   ├── storage/     # .kseg v1 format, SIMD-BP256 codecs, SBBF bloom, dynamic shredder & zero-copy reader
+│   ├── storage/     # .kseg v1 format, SIMD-BP256 codecs, trace/trigram SBBF blooms, dynamic shredder & reader
 │   ├── query/       # Low-level granule-pruning scanner & dict-indexed group-by
 │   ├── shard/       # Durable WAL, hot SoA memtable, POSIX mmap segments, L0->L1 compaction & O(1) TTL
 │   ├── kql/         # Zig-style #soa lexer/AST, KPLN v1 binary IR, IEEE-754 log sketch & parallel executor
@@ -32,7 +32,7 @@ kiba/
 ├── internal/
 │   ├── shard/       # Zero-alloc Jump Consistent Hash router
 │   ├── wire/        # KIBA v1 binary TCP client, KV encoder & sparse LogSketch merger
-│   ├── otlp/        # Zero-dependency OpenTelemetry OTLP/HTTP JSON decoder (`/v1/logs`, `/v1/traces`)
+│   ├── otlp/        # Zero-dependency OpenTelemetry OTLP/HTTP Protobuf & JSON (`/v1/logs`, `/v1/traces`, `/v1/metrics`)
 │   ├── metrics/     # Zero-dependency atomic counters & Prometheus text exposition (`GET /metrics`)
 │   └── cluster/     # Distributed JumpHash ingest & lossless scatter-gather coordinator
 ├── pkg/

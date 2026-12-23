@@ -4,8 +4,9 @@ KSEG_MAGIC :: [4]u8{'K', 'S', 'E', 'G'}
 KSEG_FORMAT_VERSION :: u16(1)
 DEFAULT_GRANULE_ROWS :: u32(8192)
 MAX_PROMOTED_COLS :: 256
-DEFAULT_TRACE_BLOOM_BLOCKS :: u32(256) // 256 * 32B = 8 KiB per 8,192-row granule (~8 bits/key)
-DEFAULT_STR_BLOOM_BLOCKS :: u16(16)    // 16 * 32B = 512 B per granule
+DEFAULT_TRACE_BLOOM_BLOCKS :: u32(256)   // 256 * 32B = 8 KiB per 8,192-row granule (~8 bits/key)
+DEFAULT_TRIGRAM_BLOOM_BLOCKS :: u32(128) // 128 * 32B = 4 KiB per 8,192-row granule (32,768 bits)
+DEFAULT_STR_BLOOM_BLOCKS :: u16(16)      // 16 * 32B = 512 B per granule
 
 // Zone_Map stores inclusive min/max timestamp bounds for O(1) segment and granule pruning.
 Zone_Map :: struct {
@@ -79,27 +80,28 @@ F64_Zone_Map :: struct #packed {
 
 // Envelope_Directory sits at header.directory_offset and maps all top-level section offsets.
 Envelope_Directory :: struct #packed {
-	granule_meta_offset:         u64,
-	trace_bloom_offset:          u64,
-	trace_bloom_blocks_per_gran: u32,
-	_pad0:                       u32,
+	granule_meta_offset:           u64,
+	trace_bloom_offset:            u64,
+	trace_bloom_blocks_per_gran:   u32,
+	trigram_bloom_blocks_per_gran: u32,
+	trigram_bloom_offset:          u64,
 
-	shard_keys_offset:           u64,
-	kinds_offset:                u64,
-	severities_offset:           u64,
-	trace_ids_offset:            u64,
-	span_ids_offset:             u64,
+	shard_keys_offset:             u64,
+	kinds_offset:                  u64,
+	severities_offset:             u64,
+	trace_ids_offset:              u64,
+	span_ids_offset:               u64,
 
-	sparse_offsets_offset:       u64,
-	sparse_data_offset:          u64,
-	sparse_data_len:             u64,
+	sparse_offsets_offset:         u64,
+	sparse_data_offset:            u64,
+	sparse_data_len:               u64,
 
-	col_descs_offset:            u64,
-	key_names_offset:            u64,
-	key_names_len:               u64,
+	col_descs_offset:              u64,
+	key_names_offset:              u64,
+	key_names_len:                 u64,
 }
 
-#assert(size_of(Envelope_Directory) == 112)
+#assert(size_of(Envelope_Directory) == 120)
 
 // Promoted_Col_Desc describes one dynamically shredded, dense typed attribute column.
 Promoted_Col_Desc :: struct #packed {

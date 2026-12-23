@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -209,6 +211,163 @@ func TestGatewayOTLPAndPrometheusMetricsEndToEnd(t *testing.T) {
 	} {
 		if !strings.Contains(metricsText, want) {
 			t.Fatalf("GET /metrics missing %q\nOutput:\n%s", want, metricsText)
+		}
+	}
+}
+
+func pbTag(dst []byte, field uint32, wt uint8) []byte {
+	return binary.AppendUvarint(dst, uint64(field)<<3|uint64(wt))
+}
+func pbVar(field uint32, v uint64) []byte { return binary.AppendUvarint(pbTag(nil, field, 0), v) }
+func pbF64(field uint32, v uint64) []byte { return binary.LittleEndian.AppendUint64(pbTag(nil, field, 1), v) }
+func pbDbl(field uint32, v float64) []byte { return pbF64(field, math.Float64bits(v)) }
+func pbLen(field uint32, b []byte) []byte {
+	out := binary.AppendUvarint(pbTag(nil, field, 2), uint64(len(b)))
+	return append(out, b...)
+}
+func pbStr(field uint32, s string) []byte { return pbLen(field, []byte(s)) }
+func pbJoin(parts ...[]byte) []byte {
+	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+func pbKVStr(k, v string) []byte { return pbJoin(pbStr(1, k), pbLen(2, pbStr(1, v))) }
+
+func TestGatewayOTLPProtobufAndMetricsEndToEnd(t *testing.T) {
+	engineBin := findEngineBin()
+	if engineBin == "" {
+		t.Skip("kiba-engine binary not built (run `just test-cluster`)")
+	}
+
+	addr := pickFreePort(t)
+	dir := t.TempDir()
+	cmd := exec.Command(engineBin, "serve", "--addr", addr, "--dir", dir, "--sync", "flush")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start kiba-engine: %v", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	}()
+
+	coord, err := cluster.NewCoordinator([]string{addr}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	defer coord.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if h := coord.Health(); len(h) == 1 && h[0].Healthy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("shard did not become healthy")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	reg := metrics.NewRegistry()
+	ts := httptest.NewServer(newHTTPHandler(coord, reg))
+	defer ts.Close()
+
+	// 1. Send gzip-compressed OTLP/HTTP Protobuf log to POST /v1/logs.
+	res := pbLen(1, pbKVStr("service.name", "billing"))
+	logRec := pbJoin(
+		pbF64(1, 1735000010000000000),
+		pbVar(2, 17),
+		pbLen(5, pbStr(1, "fatal deadlock-proto-9 on shard")),
+	)
+	logsPB := pbLen(1, pbJoin(pbLen(1, res), pbLen(2, pbLen(2, logRec))))
+
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, _ = gzw.Write(logsPB)
+	_ = gzw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/logs", &gzBuf)
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/logs protobuf failed: err=%v resp=%v", err, resp)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/x-protobuf") {
+		t.Fatalf("expected application/x-protobuf response Content-Type, got %q", ct)
+	}
+	_ = resp.Body.Close()
+
+	// 2. Send OTLP/HTTP Protobuf metric (Histogram) to POST /v1/metrics.
+	dpHist := pbJoin(
+		pbF64(3, 1735000011000000000),
+		pbF64(4, 2),
+		pbDbl(5, 600.0),
+		pbDbl(11, 200.0),
+		pbDbl(12, 400.0),
+	)
+	metricPB := pbJoin(
+		pbStr(1, "http.server.duration"),
+		pbStr(3, "ms"),
+		pbLen(9, pbLen(1, dpHist)),
+	)
+	metricsReqPB := pbLen(1, pbJoin(pbLen(1, res), pbLen(2, pbLen(2, metricPB))))
+
+	resp, err = http.Post(ts.URL+"/v1/metrics", "application/x-protobuf", bytes.NewReader(metricsReqPB))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/metrics protobuf failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	// 3. Flush to immutable .kseg and run trigram ~= log search + OTLP metric KQL query.
+	resp, err = http.Post(ts.URL+"/v1/admin/flush", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("flush failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	qLog := `{"dsl": "@all | body ~= \"deadlock-proto-9\" | take(5)", "now_ns": 1735000100000000000}`
+	resp, err = http.Post(ts.URL+"/v1/query", "application/json", strings.NewReader(qLog))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("trigram query failed: err=%v resp=%v", err, resp)
+	}
+	var qrLog cluster.QueryResponse
+	_ = json.NewDecoder(resp.Body).Decode(&qrLog)
+	_ = resp.Body.Close()
+	if qrLog.MatchedRows != 1 || len(qrLog.Rows) != 1 {
+		t.Fatalf("expected 1 protobuf log match via trigram ~=, got %+v", qrLog)
+	}
+
+	qMet := `{"dsl": "@all | kind == metric && metric.name == \"http.server.duration\" | by(service) -> avg(value), max(max)", "now_ns": 1735000100000000000}`
+	resp, err = http.Post(ts.URL+"/v1/query", "application/json", strings.NewReader(qMet))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("metric query failed: err=%v resp=%v", err, resp)
+	}
+	var qrMet cluster.QueryResponse
+	_ = json.NewDecoder(resp.Body).Decode(&qrMet)
+	_ = resp.Body.Close()
+	if qrMet.MatchedRows != 1 || len(qrMet.AggRows) != 1 || qrMet.AggRows[0].Values[0] != 300.0 || qrMet.AggRows[0].Values[1] != 400.0 {
+		t.Fatalf("unexpected OTLP protobuf metric query result: %+v", qrMet)
+	}
+
+	// 4. Verify Prometheus /metrics tracks otlp_logs and otlp_metrics counters.
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics failed: %v", err)
+	}
+	defer mResp.Body.Close()
+	rawM, _ := io.ReadAll(mResp.Body)
+	mText := string(rawM)
+	for _, want := range []string{
+		`kiba_gateway_ingest_events_total{protocol="otlp_logs"} 1`,
+		`kiba_gateway_ingest_events_total{protocol="otlp_metrics"} 1`,
+		`kiba_gateway_queries_total{type="dsl"} 2`,
+	} {
+		if !strings.Contains(mText, want) {
+			t.Fatalf("GET /metrics missing %q\nOutput:\n%s", want, mText)
 		}
 	}
 }

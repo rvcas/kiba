@@ -273,9 +273,11 @@ Bound_Expr :: struct {
 	col_idx:          int, // -1 if envelope or not promoted (sparse fallback)
 	col_type:         batch.Attr_Type,
 	str_dict_id:      u32,
-	str_dict_missing: bool, // true if promoted String == literal not in dictionary -> always false!
+	str_dict_missing: bool, // true if promoted String == / ~= literal absent from segment dictionary
 	str_dict_hash:    u64,
 	trace_hash:       u64,
+	tri_hashes:       [16]u64,
+	tri_count:        u8,
 }
 
 @(private)
@@ -383,13 +385,54 @@ bind_exprs_for_segment :: proc(p: ^Plan_View, r: ^storage.Segment_Reader, bound:
 				if ci, ok := storage.segment_find_col(r, key); ok {
 					be.col_idx = ci
 					be.col_type = batch.Attr_Type(r.col_descs[ci].attr_type)
-					if be.col_type == .String && op == .Eq && Plan_Val_Type(e.val_type) == .String {
+					if be.col_type == .String && Plan_Val_Type(e.val_type) == .String {
 						target := plan_lit_str(p, u32(e.c))
-						if did, dok := storage.segment_col_str_dict_lookup(r, ci, target); dok {
-							be.str_dict_id = did
-							be.str_dict_hash = storage.hash64_mix(u64(did))
+						if op == .Eq {
+							if did, dok := storage.segment_col_str_dict_lookup(r, ci, target); dok {
+								be.str_dict_id = did
+								be.str_dict_hash = storage.hash64_mix(u64(did))
+							} else {
+								be.str_dict_missing = true
+							}
+						} else if op == .Contains && len(target) > 0 {
+							// Segment-level dictionary check: if zero dict entries contain target, skip entire segment!
+							if offsets, dbytes, dok := storage.segment_col_str_dict(r, ci); dok {
+								dcount := len(offsets) - 1
+								if dcount <= 65536 {
+									any_match := false
+									for di := 0; di < dcount; di += 1 {
+										sv := string(dbytes[offsets[di]:offsets[di+1]])
+										if strings.contains(sv, target) {
+											any_match = true
+											break
+										}
+									}
+									if !any_match {
+										be.str_dict_missing = true
+									}
+								}
+							}
+						}
+					}
+				}
+				// Precompute up to 16 evenly-spaced trigram hashes for O(1) per-granule SBBF pruning
+				// (works identically for both promoted string columns and sparse tail attributes!).
+				if op == .Contains && Plan_Val_Type(e.val_type) == .String {
+					needle := plan_lit_str(p, u32(e.c))
+					if len(needle) >= 3 {
+						raw := transmute([]u8)needle
+						total_tris := len(raw) - 2
+						if total_tris <= 16 {
+							for ti := 0; ti < total_tris; ti += 1 {
+								be.tri_hashes[ti] = storage.trigram_hash(raw[ti], raw[ti+1], raw[ti+2])
+							}
+							be.tri_count = u8(total_tris)
 						} else {
-							be.str_dict_missing = true
+							for k := 0; k < 16; k += 1 {
+								ti := (k * (total_tris - 1)) / 15
+								be.tri_hashes[k] = storage.trigram_hash(raw[ti], raw[ti+1], raw[ti+2])
+							}
+							be.tri_count = 16
 						}
 					}
 				}
@@ -414,7 +457,7 @@ can_prune_segment :: proc(p: ^Plan_View, bound: []Bound_Expr, expr_idx: int) -> 
 	if op == .And {
 		return can_prune_segment(p, bound, int(u32(e.a))) || can_prune_segment(p, bound, int(u32(e.b)))
 	}
-	if op == .Eq && bound[expr_idx].str_dict_missing {
+	if (op == .Eq || op == .Contains) && bound[expr_idx].str_dict_missing {
 		return true
 	}
 	return false
@@ -486,6 +529,17 @@ can_prune_granule :: proc(
 	case .Env_Span, .Env_Shard:
 		// no granule index yet
 	case .Attr:
+		// Per-granule trigram Split-Block Bloom pruning applies to BOTH promoted string columns and sparse payloads!
+		if op == .Contains && be.tri_count > 0 {
+			tb := storage.segment_granule_trigram_bloom(r, gran_idx)
+			if len(tb) > 0 {
+				for ti := 0; ti < int(be.tri_count); ti += 1 {
+					if !storage.bloom_may_contain(tb, be.tri_hashes[ti]) {
+						return true
+					}
+				}
+			}
+		}
 		if be.col_idx >= 0 {
 			switch be.col_type {
 			case .String:
