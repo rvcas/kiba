@@ -1,0 +1,25 @@
+{{- if .Values.operator.enabled }}
+Kiba Operator has been installed in namespace "{{ .Release.Namespace }}".
+
+Create your first KibaCluster:
+
+  kubectl apply -f deploy/operator/samples/kibacluster.yaml
+  kubectl get kibaclusters -w
+{{- else }}
+Kiba ({{ .Values.engine.shards }} Odin shards + {{ .Values.gateway.replicas }} Go gateways) has been installed!
+
+1. Port-forward the HTTP gateway:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kiba.fullname" . }}-gateway {{ .Values.gateway.service.port }}:{{ .Values.gateway.service.port }}
+
+2. Check cluster shard health:
+   curl -s http://localhost:{{ .Values.gateway.service.port }}/healthz
+
+3. Ingest an event:
+   curl -s -X POST http://localhost:{{ .Values.gateway.service.port }}/v1/ingest \
+     -H 'Content-Type: application/json' \
+     -d '[{"kind":"span","severity":17,"attrs":{"service":"checkout","latency_ms":342,"http.status":502}}]'
+
+4. Query with Kiba Query DSL:
+   curl -s -X POST http://localhost:{{ .Values.gateway.service.port }}/v1/query \
+     -d '@15m | by(service) -> count(), p99(latency_ms) as p99, rate(http.status >= 500) as err_pct | top(10, p99)'
+{{- end }}

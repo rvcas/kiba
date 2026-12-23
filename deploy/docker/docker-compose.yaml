@@ -1,0 +1,43 @@
+# Local 3-shard Kiba cluster + HTTP gateway for bare-metal / Docker self-hosting.
+# Run from repo root: docker compose -f deploy/docker/docker-compose.yaml up --build
+services:
+  shard-0:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.engine
+    command: ["--addr", "0.0.0.0:9100", "--dir", "/var/lib/kiba", "--sync", "flush"]
+    volumes:
+      - shard0-data:/var/lib/kiba
+
+  shard-1:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.engine
+    command: ["--addr", "0.0.0.0:9100", "--dir", "/var/lib/kiba", "--sync", "flush"]
+    volumes:
+      - shard1-data:/var/lib/kiba
+
+  shard-2:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.engine
+    command: ["--addr", "0.0.0.0:9100", "--dir", "/var/lib/kiba", "--sync", "flush"]
+    volumes:
+      - shard2-data:/var/lib/kiba
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.gateway
+    command: ["-addr", ":8080", "-shards", "shard-0:9100,shard-1:9100,shard-2:9100"]
+    ports:
+      - "8080:8080"
+    depends_on:
+      - shard-0
+      - shard-1
+      - shard-2
+
+volumes:
+  shard0-data:
+  shard1-data:
+  shard2-data:

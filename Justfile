@@ -5,16 +5,17 @@ bin_dir := "bin"
 engine_src := "src"
 engine_bin := bin_dir + "/kiba-engine"
 gateway_bin := bin_dir + "/kiba-gateway"
+operator_bin := bin_dir + "/kiba-operator"
 
 # Show available recipes
 default:
     @just --list
 
 # Build all binaries (dev)
-build: build-engine build-gateway
+build: build-engine build-gateway build-operator
 
 # Build all binaries (release / optimized)
-build-release: build-engine-release build-gateway-release
+build-release: build-engine-release build-gateway-release build-operator-release
 
 # Build the Odin OLAP engine (dev)
 build-engine:
@@ -36,8 +37,18 @@ build-gateway-release:
     mkdir -p {{bin_dir}}
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o {{gateway_bin}} ./cmd/kiba-gateway
 
-# Run all test suites
-test: test-engine test-services
+# Build the zero-dependency Go Kubernetes operator (dev)
+build-operator:
+    mkdir -p {{bin_dir}}
+    cd deploy/operator && go build -o ../../{{operator_bin}} ./cmd/kiba-operator
+
+# Build the zero-dependency Go Kubernetes operator (optimized, stripped)
+build-operator-release:
+    mkdir -p {{bin_dir}}
+    cd deploy/operator && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../{{operator_bin}} ./cmd/kiba-operator
+
+# Run all unit test suites (Odin engine, Go services/SDK, and K8s operator)
+test: test-engine test-services test-operator
 
 # Run Odin engine tests across all packages
 test-engine:
@@ -47,6 +58,10 @@ test-engine:
 test-services:
     go test -race -count=1 ./...
 
+# Run Kubernetes operator tests
+test-operator:
+    cd deploy/operator && go test -race -count=1 ./...
+
 # Build Odin engine and run live 3-shard Go gateway <-> Odin shard cluster integration tests
 test-cluster: build-engine
     KIBA_ENGINE_BIN=$PWD/{{engine_bin}} go test -v -race -count=1 ./internal/cluster/...
@@ -55,6 +70,7 @@ test-cluster: build-engine
 check:
     odin check {{engine_src}} -vet
     go vet ./...
+    cd deploy/operator && go vet ./...
 
 # Run the Odin engine binary
 run-engine *args: build-engine

@@ -1,0 +1,20 @@
+{{- if not .Values.operator.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kiba.fullname" . }}-shards
+  labels:
+    {{- include "kiba.labels" . | nindent 4 }}
+    app.kubernetes.io/component: shard
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: {{ include "kiba.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: shard
+  ports:
+    - name: kiba-wire
+      port: {{ .Values.engine.port }}
+      targetPort: kiba-wire
+{{- end }}

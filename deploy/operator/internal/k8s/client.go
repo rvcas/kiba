@@ -1,0 +1,207 @@
+// Package k8s implements a minimal, zero-dependency Kubernetes API REST client
+// using Go's standard net/http and crypto/tls packages.
+package k8s
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/rvcas/kiba/deploy/operator/internal/api"
+)
+
+const (
+	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+)
+
+type Client struct {
+	baseURL    string
+	token      string
+	httpClient *http.Client
+}
+
+// NewClient constructs a Kubernetes REST client targeting an explicit apiserver URL (e.g. kubectl proxy or mock server).
+func NewClient(baseURL, bearerToken string, httpClient *http.Client) *Client {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	return &Client{
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		token:      bearerToken,
+		httpClient: httpClient,
+	}
+}
+
+// NewInClusterClient configures TLS and bearer-token auth from the Pod's mounted ServiceAccount.
+func NewInClusterClient() (*Client, error) {
+	host := os.Getenv("KUBERNETES_SERVICE_HOST")
+	port := os.Getenv("KUBERNETES_SERVICE_PORT")
+	if host == "" || port == "" {
+		return nil, errors.New("not running in-cluster (KUBERNETES_SERVICE_HOST/PORT unset); pass -apiserver")
+	}
+
+	tokenBytes, err := os.ReadFile(serviceAccountTokenPath)
+	if err != nil {
+		return nil, fmt.Errorf("read serviceaccount token: %w", err)
+	}
+	caBytes, err := os.ReadFile(serviceAccountCAPath)
+	if err != nil {
+		return nil, fmt.Errorf("read serviceaccount ca.crt: %w", err)
+	}
+
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caBytes) {
+		return nil, errors.New("failed to parse serviceaccount CA certificate")
+	}
+
+	hc := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+
+	return &Client{
+		baseURL:    "https://" + net.JoinHostPort(host, port),
+		token:      strings.TrimSpace(string(tokenBytes)),
+		httpClient: hc,
+	}, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path, contentType string, body any) (int, []byte, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, respBody, nil
+}
+
+// ListKibaClusters lists all KibaCluster CRs in namespace (or across all namespaces if empty).
+func (c *Client) ListKibaClusters(ctx context.Context, namespace string) ([]api.KibaCluster, error) {
+	path := fmt.Sprintf("/apis/%s/%s/%s", api.Group, api.Version, api.Plural)
+	if namespace != "" {
+		path = fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s", api.Group, api.Version, namespace, api.Plural)
+	}
+	code, body, err := c.do(ctx, http.MethodGet, path, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code < 200 || code >= 300 {
+		return nil, fmt.Errorf("list kibaclusters HTTP %d: %s", code, string(body))
+	}
+	var list api.KibaClusterList
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+// ApplyResource idempotently creates (POST) or merge-patches (PATCH) a Kubernetes resource.
+// Using merge-patch on existing resources preserves immutable cluster-assigned fields like Service.spec.clusterIP.
+func (c *Client) ApplyResource(ctx context.Context, collectionPath, name string, obj any) error {
+	itemPath := collectionPath + "/" + name
+	code, body, err := c.do(ctx, http.MethodGet, itemPath, "", nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		pcode, pbody, perr := c.do(ctx, http.MethodPost, collectionPath, "application/json", obj)
+		if perr != nil {
+			return perr
+		}
+		if pcode < 200 || pcode >= 300 {
+			return fmt.Errorf("create %s HTTP %d: %s", itemPath, pcode, string(pbody))
+		}
+		return nil
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("get %s HTTP %d: %s", itemPath, code, string(body))
+	}
+
+	pcode, pbody, perr := c.do(ctx, http.MethodPatch, itemPath, "application/merge-patch+json", obj)
+	if perr != nil {
+		return perr
+	}
+	if pcode < 200 || pcode >= 300 {
+		return fmt.Errorf("patch %s HTTP %d: %s", itemPath, pcode, string(pbody))
+	}
+	return nil
+}
+
+// GetReadyReplicas reads .status.readyReplicas from a StatefulSet or Deployment.
+func (c *Client) GetReadyReplicas(ctx context.Context, itemPath string) (int32, error) {
+	code, body, err := c.do(ctx, http.MethodGet, itemPath, "", nil)
+	if err != nil {
+		return 0, err
+	}
+	if code == http.StatusNotFound {
+		return 0, nil
+	}
+	if code < 200 || code >= 300 {
+		return 0, fmt.Errorf("get %s HTTP %d: %s", itemPath, code, string(body))
+	}
+	var payload struct {
+		Status struct {
+			ReadyReplicas int32 `json:"readyReplicas"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return 0, err
+	}
+	return payload.Status.ReadyReplicas, nil
+}
+
+// PatchKibaClusterStatus updates the /status subresource of a KibaCluster.
+func (c *Client) PatchKibaClusterStatus(ctx context.Context, namespace, name string, st api.KibaClusterStatus) error {
+	path := fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s/%s/status", api.Group, api.Version, namespace, api.Plural, name)
+	payload := map[string]any{"status": st}
+	code, body, err := c.do(ctx, http.MethodPatch, path, "application/merge-patch+json", payload)
+	if err != nil {
+		return err
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("patch status %s HTTP %d: %s", path, code, string(body))
+	}
+	return nil
+}

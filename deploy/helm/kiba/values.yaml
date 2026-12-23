@@ -1,4 +1,14 @@
 # Default values for self-hosting Kiba on Kubernetes.
+#
+# Standalone mode (default, operator.enabled=false):
+#   Deploys the Odin shard StatefulSet, Headless Service, and Go HTTP Gateway directly.
+#
+# Operator mode (operator.enabled=true):
+#   Deploys kiba-operator + RBAC + KibaCluster CRD so clusters are managed declaratively
+#   via KibaCluster custom resources.
+
+nameOverride: ""
+fullnameOverride: ""
 
 engine:
   image:
@@ -6,6 +16,8 @@ engine:
     tag: "0.1.0"
     pullPolicy: IfNotPresent
   shards: 3
+  port: 9100
+  syncMode: flush # none | flush | batch
   storage:
     storageClassName: ""
     size: 100Gi
@@ -25,6 +37,28 @@ gateway:
   service:
     type: ClusterIP
     port: 8080
+  resources:
+    requests:
+      cpu: "250m"
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
 
 operator:
   enabled: false
+  image:
+    repository: ghcr.io/rvcas/kiba-operator
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  watchNamespace: "" # empty = watch all namespaces
+  resyncInterval: "10s"
+  resources:
+    requests:
+      cpu: "100m"
+      memory: 64Mi
+    limits:
+      memory: 128Mi

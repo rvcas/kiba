@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+
+FROM debian:bookworm-slim AS builder
+
+ARG ODIN_VERSION=dev-2026-12
+ARG TARGETARCH=amd64
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl clang lld tar gzip \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL "https://github.com/odin-lang/Odin/releases/download/${ODIN_VERSION}/odin-linux-${TARGETARCH}-${ODIN_VERSION}.tar.gz" \
+        -o /tmp/odin.tar.gz \
+    && mkdir -p /opt/odin \
+    && tar -xzf /tmp/odin.tar.gz -C /opt/odin --strip-components=1 \
+    && rm /tmp/odin.tar.gz
+
+WORKDIR /src
+COPY src/ ./src/
+
+RUN /opt/odin/odin build src -out:/kiba-engine -o:speed -no-bounds-check
+
+FROM debian:bookworm-slim
+
+RUN useradd -u 65532 -m -s /usr/sbin/nologin kiba \
+    && mkdir -p /var/lib/kiba \
+    && chown 65532:65532 /var/lib/kiba
+
+COPY --from=builder /kiba-engine /usr/local/bin/kiba-engine
+
+USER 65532:65532
+EXPOSE 9100
+VOLUME ["/var/lib/kiba"]
+
+ENTRYPOINT ["/usr/local/bin/kiba-engine", "serve"]
+CMD ["--addr", "0.0.0.0:9100", "--dir", "/var/lib/kiba", "--sync", "flush"]

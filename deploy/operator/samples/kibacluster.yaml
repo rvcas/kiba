@@ -1,0 +1,19 @@
+apiVersion: kiba.dev/v1alpha1
+kind: KibaCluster
+metadata:
+  name: observability
+  namespace: default
+spec:
+  shards: 3
+  engine:
+    image: ghcr.io/rvcas/kiba-engine:0.1.0
+    syncMode: flush
+    storageSize: 100Gi
+    cpuRequest: "1"
+    memoryRequest: 2Gi
+    memoryLimit: 4Gi
+  gateway:
+    image: ghcr.io/rvcas/kiba-gateway:0.1.0
+    replicas: 2
+    serviceType: ClusterIP
+    port: 8080

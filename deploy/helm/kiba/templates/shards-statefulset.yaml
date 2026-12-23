@@ -1,0 +1,77 @@
+{{- if not .Values.operator.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "kiba.fullname" . }}-shard
+  labels:
+    {{- include "kiba.labels" . | nindent 4 }}
+    app.kubernetes.io/component: shard
+spec:
+  serviceName: {{ include "kiba.fullname" . }}-shards
+  replicas: {{ .Values.engine.shards }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kiba.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: shard
+  template:
+    metadata:
+      labels:
+        {{- include "kiba.labels" . | nindent 8 }}
+        app.kubernetes.io/component: shard
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "kiba.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: shard
+      containers:
+        - name: kiba-engine
+          image: "{{ .Values.engine.image.repository }}:{{ .Values.engine.image.tag }}"
+          imagePullPolicy: {{ .Values.engine.image.pullPolicy }}
+          args:
+            - "--addr"
+            - "0.0.0.0:{{ .Values.engine.port }}"
+            - "--dir"
+            - "/var/lib/kiba"
+            - "--sync"
+            - "{{ .Values.engine.syncMode }}"
+          ports:
+            - name: kiba-wire
+              containerPort: {{ .Values.engine.port }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/kiba
+          readinessProbe:
+            tcpSocket:
+              port: kiba-wire
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: kiba-wire
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.engine.resources | nindent 12 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.engine.storage.storageClassName }}
+        storageClassName: {{ .Values.engine.storage.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.engine.storage.size }}
+{{- end }}

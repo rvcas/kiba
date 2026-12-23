@@ -34,8 +34,9 @@ kiba/
 ├── pkg/
 │   └── kplan/       # Zero-dependency Go SDK builder for canonical KPLN v1 binary plans
 ├── deploy/
-│   ├── helm/kiba/   # Helm chart for Kubernetes self-hosting
-│   └── operator/    # Kubernetes operator design & CRDs
+│   ├── docker/      # Multi-stage Dockerfiles (engine, gateway, operator) & 3-shard docker-compose.yaml
+│   ├── helm/kiba/   # Production Helm chart (standalone StatefulSet+Gateway or Operator mode)
+│   └── operator/    # Zero-dependency Go Kubernetes Operator (`KibaCluster` v1alpha1 CRD)
 ├── docs/
 │   └── ARCHITECTURE.md
 ├── go.mod           # Go module (stdlib-only services & SDK layer)
@@ -51,10 +52,10 @@ Requires [Odin](https://odin-lang.org/), [Go](https://go.dev/) (1.24+), and [Jus
 # List available recipes
 just
 
-# Build both the Odin engine and Go gateway
+# Build the Odin engine, Go gateway, and Kubernetes operator
 just build
 
-# Run all Odin and Go unit tests
+# Run all unit tests (Odin engine, Go services/SDK, and K8s operator)
 just test
 
 # Run the live 3-shard Go gateway <-> Odin shard cluster integration test
@@ -65,10 +66,14 @@ just bench
 just bench-shard
 just bench-kql
 
-# Start a local 2-shard cluster + HTTP gateway
-./bin/kiba-engine serve --addr 127.0.0.1:9100 --dir ./data/shard-0 &
-./bin/kiba-engine serve --addr 127.0.0.1:9101 --dir ./data/shard-1 &
-./bin/kiba-gateway -addr :8080 -shards 127.0.0.1:9100,127.0.0.1:9101
+# Self-host on Kubernetes (Helm standalone or Operator mode)
+helm install kiba deploy/helm/kiba
+# Or with the KibaCluster Operator:
+helm install kiba-operator deploy/helm/kiba --set operator.enabled=true
+kubectl apply -f deploy/operator/samples/kibacluster.yaml
+
+# Or run a local 3-shard cluster via Docker Compose or bare metal
+docker compose -f deploy/docker/docker-compose.yaml up --build
 ```
 
 ## Architecture
