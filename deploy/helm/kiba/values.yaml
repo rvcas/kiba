@@ -1,0 +1,30 @@
+# Default values for self-hosting Kiba on Kubernetes.
+
+engine:
+  image:
+    repository: ghcr.io/rvcas/kiba-engine
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  shards: 3
+  storage:
+    storageClassName: ""
+    size: 100Gi
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      memory: 4Gi
+
+gateway:
+  image:
+    repository: ghcr.io/rvcas/kiba-gateway
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  replicas: 2
+  service:
+    type: ClusterIP
+    port: 8080
+
+operator:
+  enabled: false

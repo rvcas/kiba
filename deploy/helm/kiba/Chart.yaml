@@ -1,0 +1,14 @@
+apiVersion: v2
+name: kiba
+description: Self-hosted, ultra-fast, schema-less OLAP database for observability
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - olap
+  - observability
+  - database
+  - odin
+home: https://github.com/rvcas/kiba
+sources:
+  - https://github.com/rvcas/kiba

@@ -1,0 +1,65 @@
+# Kiba command orchestration
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+bin_dir := "bin"
+engine_src := "engine/src"
+engine_bin := bin_dir + "/kiba-engine"
+gateway_bin := bin_dir + "/kiba-gateway"
+
+# Show available recipes
+default:
+    @just --list
+
+# Build all binaries (dev)
+build: build-engine build-gateway
+
+# Build all binaries (release / optimized)
+build-release: build-engine-release build-gateway-release
+
+# Build the Odin OLAP engine (dev)
+build-engine:
+    mkdir -p {{bin_dir}}
+    odin build {{engine_src}} -out:{{engine_bin}} -o:minimal -vet
+
+# Build the Odin OLAP engine (optimized)
+build-engine-release:
+    mkdir -p {{bin_dir}}
+    odin build {{engine_src}} -out:{{engine_bin}} -o:speed -no-bounds-check
+
+# Build the Go services gateway (dev)
+build-gateway:
+    mkdir -p {{bin_dir}}
+    cd services && go build -o ../{{gateway_bin}} ./cmd/kiba-gateway
+
+# Build the Go services gateway (optimized, stripped)
+build-gateway-release:
+    mkdir -p {{bin_dir}}
+    cd services && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../{{gateway_bin}} ./cmd/kiba-gateway
+
+# Run all test suites
+test: test-engine test-services
+
+# Run Odin engine tests across all packages
+test-engine:
+    odin test {{engine_src}} -all-packages -vet
+
+# Run Go services tests
+test-services:
+    cd services && go test -race -count=1 ./...
+
+# Type-check Odin and vet Go without emitting binaries
+check:
+    odin check {{engine_src}} -vet
+    cd services && go vet ./...
+
+# Run the Odin engine binary
+run-engine *args: build-engine
+    ./{{engine_bin}} {{args}}
+
+# Run the Go gateway binary
+run-gateway *args: build-gateway
+    ./{{gateway_bin}} {{args}}
+
+# Remove build artifacts
+clean:
+    rm -rf {{bin_dir}}
