@@ -1218,7 +1218,7 @@ execute_plan_ex :: proc(
 	mode := Result_Mode(p.header.result_mode)
 	res = Query_Result {
 		mode      = mode,
-		stats     = shard.Shard_Scan_Stats{segments_total = u32(len(s.segments))},
+		stats     = shard.Shard_Scan_Stats{segments_total = u32(len(s.segments) + len(s.cold_segments))},
 		allocator = allocator,
 	}
 
@@ -1252,8 +1252,11 @@ execute_plan_ex :: proc(
 	comp_key_b := strings.builder_make(0, 128, allocator)
 	defer strings.builder_destroy(&comp_key_b)
 
-	// 1. Execute across all mmap'd .kseg segments in parallel across CPU cores!
+	// 1. Execute across all mmap'd hot .kseg segments in parallel across CPU cores!
 	execute_segments_parallel(&p, s.segments[:], vbucket_mask, has_vbucket_mask, &res.stats, &res.matched_rows, &agg_tbl, &rows_out, allocator)
+
+	// 1b. Execute across cold object-storage segments with zero-network pruning & byte-range hydration!
+	execute_cold_segments(&p, s, vbucket_mask, has_vbucket_mask, &res.stats, &res.matched_rows, &agg_tbl, &rows_out, allocator)
 
 	// 2. Fold in hot uncommitted memtable rows!
 	filter_vb := has_vbucket_mask && vbucket_mask != max(u64)

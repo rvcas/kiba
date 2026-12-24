@@ -45,6 +45,7 @@ const (
 	OpExportVBuckets Op = 0x08
 	OpPruneVBuckets  Op = 0x09
 	OpVBucketDigests Op = 0x0A
+	OpTierCold       Op = 0x0B
 
 	OpPong              Op = 0x81
 	OpIngestAck         Op = 0x82
@@ -55,6 +56,7 @@ const (
 	OpExportAck         Op = 0x87
 	OpPruneAck          Op = 0x88
 	OpVBucketDigestsAck Op = 0x89
+	OpTierColdAck       Op = 0x8A
 	OpError             Op = 0xFF
 )
 
@@ -678,6 +680,32 @@ func (c *ShardClient) QueryDSLMasked(dsl string, nowNS int64, vbucketMask uint64
 		return nil, errors.New("unexpected response to QUERY_DSL")
 	}
 	return DecodePartialResult(body)
+}
+
+// TierColdResult reports segments and bytes offloaded to cold object storage by one shard.
+type TierColdResult struct {
+	Segments uint32 `json:"segments"`
+	Bytes    uint64 `json:"bytes"`
+}
+
+// TierCold instructs the shard to offload eligible immutable .kseg segments to its configured --cold-url.
+func (c *ShardClient) TierCold(olderThanNS int64, forceAll bool) (TierColdResult, error) {
+	var req [9]byte
+	binary.LittleEndian.PutUint64(req[0:8], uint64(olderThanNS))
+	if forceAll {
+		req[8] = 1
+	}
+	op, _, body, err := c.roundTripFull(OpTierCold, 0, req[:], 5*time.Minute)
+	if err != nil {
+		return TierColdResult{}, err
+	}
+	if op != OpTierColdAck || len(body) < 12 {
+		return TierColdResult{}, errors.New("malformed TIER_COLD_ACK")
+	}
+	return TierColdResult{
+		Segments: binary.LittleEndian.Uint32(body[0:4]),
+		Bytes:    binary.LittleEndian.Uint64(body[4:12]),
+	}, nil
 }
 
 // VBucketCounts returns per-vbucket [0..64) row counts stored on this shard.

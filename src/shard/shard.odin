@@ -7,11 +7,14 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "../batch"
 import "../storage"
 
 MANIFEST_FILE :: "MANIFEST"
 MANIFEST_HEADER :: "KIBA-MANIFEST-V1"
+MANIFEST_HEADER_V2 :: "KIBA-MANIFEST-V2"
+DEFAULT_COLD_CACHE_BYTES :: u64(512 * 1024 * 1024)
 
 // Vbucket_Digest holds an order-independent per-vbucket anti-entropy summary
 // computed over fixed envelope fields across all segments and hot memtable.
@@ -23,7 +26,7 @@ Vbucket_Digest :: struct #packed {
 
 #assert(size_of(Vbucket_Digest) == 24)
 
-// Shard_Options configures memtable sizing, durability, compaction, and .kseg encoding.
+// Shard_Options configures memtable sizing, durability, compaction, cold tiering, and .kseg encoding.
 Shard_Options :: struct {
 	memtable_max_rows:         u32,                   // auto-flush threshold (rows)
 	memtable_max_payload_bytes: int,                  // auto-flush threshold (payload arena bytes)
@@ -31,6 +34,10 @@ Shard_Options :: struct {
 	write_opts:                storage.Write_Options, // .kseg shredding/granule config
 	verify_on_open:            bool,                  // verify .kseg checksums on shard startup
 	auto_compact_l0_threshold: int,                   // 0 = manual only; >=2 triggers auto L0->L1 compaction
+	cold_url:                  string,                // optional HTTP/1.1 object-store bridge URL (e.g. http://127.0.0.1:9200)
+	cold_prefix:               string,                // optional object key prefix for this shard
+	cold_after_ns:             i64,                   // 0 = manual tiering only; >0 auto-tiers segments older than now - cold_after_ns
+	cold_cache_bytes:          u64,                   // bounded local LRU sparse disk cache cap (default 512 MiB)
 }
 
 shard_options_default :: proc() -> Shard_Options {
@@ -41,6 +48,7 @@ shard_options_default :: proc() -> Shard_Options {
 		write_opts                 = storage.write_options_default(),
 		verify_on_open             = true,
 		auto_compact_l0_threshold  = 0,
+		cold_cache_bytes           = DEFAULT_COLD_CACHE_BYTES,
 	}
 }
 
@@ -49,6 +57,7 @@ Shard_Stats :: struct {
 	segment_count:       u32,
 	l0_count:            u32,
 	l1_count:            u32,
+	cold_count:          u32,
 	total_segment_rows:  u64,
 	total_segment_bytes: u64,
 	min_ts_ns:           i64,
@@ -57,23 +66,31 @@ Shard_Stats :: struct {
 
 Shard_Open_Info :: struct {
 	segments_loaded: u32,
+	cold_loaded:     u32,
 	wal_replay:      Wal_Replay_Stats,
 }
 
 // Shard manages one durable, self-contained Kiba partition on disk:
-//   - atomic segment manifest (MANIFEST)
+//   - atomic segment manifest (MANIFEST v1/v2)
 //   - append-only checksummed WAL (wal.kwal)
 //   - active hot SoA memtable (batch.Event_Batch)
 //   - zero-copy mmap'd immutable .kseg segments (L0 & L1)
+//   - optional cold object-storage segments with sparse MAP_SHARED byte-range LRU cache
 Shard :: struct {
-	dir:         string,
-	opts:        Shard_Options,
-	wal:         Wal,
-	memtable:    batch.Event_Batch,
-	segments:    [dynamic]Mapped_Segment,
-	next_seg_id: u64,
-	scratch:     storage.Scan_Scratch,
-	allocator:   mem.Allocator,
+	dir:                   string,
+	opts:                  Shard_Options,
+	wal:                   Wal,
+	memtable:              batch.Event_Batch,
+	segments:              [dynamic]Mapped_Segment,
+	cold_segments:         [dynamic]Cold_Segment,
+	cold_mu:               sync.Mutex,
+	cold_cache_used_bytes: u64,
+	cold_lru_tick:         u64,
+	cold_range_reqs:       u64,
+	cold_range_bytes:      u64,
+	next_seg_id:           u64,
+	scratch:               storage.Scan_Scratch,
+	allocator:             mem.Allocator,
 }
 
 @(private)
@@ -121,12 +138,20 @@ parse_seg_filename :: proc(name: string) -> (id: u64, level: u8, ok: bool) {
 }
 
 @(private)
-write_manifest :: proc(s: ^Shard, segs: []Mapped_Segment, next_seg_id: u64) -> bool {
-	b := strings.builder_make(0, 128 + len(segs)*64, s.allocator)
+write_manifest_v2 :: proc(s: ^Shard, segs: []Mapped_Segment, cold_segs: []Cold_Segment, next_seg_id: u64) -> bool {
+	b := strings.builder_make(0, 128 + (len(segs)+len(cold_segs))*80, s.allocator)
 	defer strings.builder_destroy(&b)
-	fmt.sbprintf(&b, "%s\nnext_seg_id %d\n", MANIFEST_HEADER, next_seg_id)
+	hdr := MANIFEST_HEADER
+	if len(cold_segs) > 0 {
+		hdr = MANIFEST_HEADER_V2
+	}
+	fmt.sbprintf(&b, "%s\nnext_seg_id %d\n", hdr, next_seg_id)
 	for seg in segs {
 		fmt.sbprintf(&b, "seg %d %d %s\n", seg.id, seg.level, basename(seg.path))
+	}
+	for cs in cold_segs {
+		fmt.sbprintf(&b, "cold %d %d %s %d %d %d %d\n",
+			cs.id, cs.level, cs.name, cs.file_size, cs.min_ts_ns, cs.max_ts_ns, cs.row_count)
 	}
 	mpath := join_path(s.dir, MANIFEST_FILE, s.allocator)
 	defer delete(mpath, s.allocator)
@@ -134,10 +159,20 @@ write_manifest :: proc(s: ^Shard, segs: []Mapped_Segment, next_seg_id: u64) -> b
 }
 
 @(private)
+write_manifest :: proc(s: ^Shard, segs: []Mapped_Segment, next_seg_id: u64) -> bool {
+	return write_manifest_v2(s, segs, s.cold_segments[:], next_seg_id)
+}
+
+@(private)
 Manifest_Entry :: struct {
-	id:    u64,
-	level: u8,
-	name:  string,
+	id:        u64,
+	level:     u8,
+	name:      string,
+	is_cold:   bool,
+	file_size: u64,
+	min_ts_ns: i64,
+	max_ts_ns: i64,
+	row_count: u64,
 }
 
 @(private)
@@ -156,7 +191,11 @@ load_manifest :: proc(dir: string, allocator := context.allocator) -> (entries: 
 	text := string(raw)
 	lines := strings.split_lines(text, allocator)
 	defer delete(lines, allocator)
-	if len(lines) == 0 || strings.trim_space(lines[0]) != MANIFEST_HEADER {
+	if len(lines) == 0 {
+		return nil, 0, true, false
+	}
+	hdr_line := strings.trim_space(lines[0])
+	if hdr_line != MANIFEST_HEADER && hdr_line != MANIFEST_HEADER_V2 {
 		return nil, 0, true, false
 	}
 
@@ -191,6 +230,36 @@ load_manifest :: proc(dir: string, allocator := context.allocator) -> (entries: 
 				return nil, 0, true, false
 			}
 			append(&entries, Manifest_Entry{id = id, level = u8(lvl), name = strings.clone(fields[3], allocator)})
+		} else if strings.has_prefix(line, "cold ") {
+			fields := strings.fields(line, allocator)
+			defer delete(fields, allocator)
+			if len(fields) != 8 {
+				for e in entries { delete(e.name, allocator) }
+				delete(entries)
+				return nil, 0, true, false
+			}
+			id, id_ok := strconv.parse_u64(fields[1])
+			lvl, lvl_ok := strconv.parse_u64(fields[2])
+			fsz, fsz_ok := strconv.parse_u64(fields[4])
+			min_ts, min_ok := strconv.parse_i64(fields[5])
+			max_ts, max_ok := strconv.parse_i64(fields[6])
+			rc, rc_ok := strconv.parse_u64(fields[7])
+			if !id_ok || !lvl_ok || lvl > 9 || !fsz_ok || !min_ok || !max_ok || !rc_ok ||
+			   strings.contains(fields[3], "/") || fields[3] == ".." || fields[3] == "." {
+				for e in entries { delete(e.name, allocator) }
+				delete(entries)
+				return nil, 0, true, false
+			}
+			append(&entries, Manifest_Entry{
+				id        = id,
+				level     = u8(lvl),
+				name      = strings.clone(fields[3], allocator),
+				is_cold   = true,
+				file_size = fsz,
+				min_ts_ns = min_ts,
+				max_ts_ns = max_ts,
+				row_count = rc,
+			})
 		} else {
 			for e in entries { delete(e.name, allocator) }
 			delete(entries)
@@ -262,6 +331,9 @@ shard_open :: proc(
 	} else if cfg.write_opts.granule_rows > storage.DEFAULT_GRANULE_ROWS {
 		cfg.write_opts.granule_rows = storage.DEFAULT_GRANULE_ROWS
 	}
+	if cfg.cold_cache_bytes == 0 {
+		cfg.cold_cache_bytes = DEFAULT_COLD_CACHE_BYTES
+	}
 
 	if !os.exists(dir) {
 		if err := os.make_directory_all(dir); err != nil {
@@ -271,15 +343,22 @@ shard_open :: proc(
 
 	dir_copy := make([]u8, len(dir), allocator)
 	copy(dir_copy, dir)
+	if len(cfg.cold_url) > 0 {
+		cfg.cold_url = strings.clone(cfg.cold_url, allocator)
+	}
+	if len(cfg.cold_prefix) > 0 {
+		cfg.cold_prefix = strings.clone(cfg.cold_prefix, allocator)
+	}
 
 	s = Shard {
-		dir         = string(dir_copy),
-		opts        = cfg,
-		memtable    = batch.batch_init(cfg.memtable_max_rows, min(cfg.memtable_max_payload_bytes, 1024 * 1024), allocator),
-		segments    = make([dynamic]Mapped_Segment, 0, 16, allocator),
-		next_seg_id = 1,
-		scratch     = storage.scan_scratch_init(int(storage.DEFAULT_GRANULE_ROWS), allocator),
-		allocator   = allocator,
+		dir           = string(dir_copy),
+		opts          = cfg,
+		memtable      = batch.batch_init(cfg.memtable_max_rows, min(cfg.memtable_max_payload_bytes, 1024 * 1024), allocator),
+		segments      = make([dynamic]Mapped_Segment, 0, 16, allocator),
+		cold_segments = make([dynamic]Cold_Segment, 0, 8, allocator),
+		next_seg_id   = 1,
+		scratch       = storage.scan_scratch_init(int(storage.DEFAULT_GRANULE_ROWS), allocator),
+		allocator     = allocator,
 	}
 
 	// Load MANIFEST if present for atomic crash recovery without orphan duplication.
@@ -309,10 +388,44 @@ shard_open :: proc(
 	defer delete(live_set)
 	if has_manifest {
 		for e in manifest_entries {
-			live_set[e.name] = true
+			if !e.is_cold {
+				live_set[e.name] = true
+			}
 		}
+		meta_dir := join_path(dir, "cold_meta", allocator)
+		cache_dir := join_path(dir, "cold_cache", allocator)
+		defer delete(meta_dir, allocator)
+		defer delete(cache_dir, allocator)
+
 		max_id := man_next_id - 1
 		for e in manifest_entries {
+			if e.is_cold {
+				meta_name := fmt.aprintf("%s.kmeta", e.name, allocator = allocator)
+				meta_path := join_path(meta_dir, meta_name, allocator)
+				delete(meta_name, allocator)
+				cache_name := fmt.aprintf("%s.kcache", e.name, allocator = allocator)
+				cache_path := join_path(cache_dir, cache_name, allocator)
+				delete(cache_name, allocator)
+				append(&s.cold_segments, Cold_Segment{
+					id         = e.id,
+					level      = e.level,
+					name       = strings.clone(e.name, allocator),
+					file_size  = e.file_size,
+					min_ts_ns  = e.min_ts_ns,
+					max_ts_ns  = e.max_ts_ns,
+					row_count  = e.row_count,
+					meta_path  = meta_path,
+					cache_path = cache_path,
+					fd         = -1,
+					hydrated   = make([dynamic]storage.Byte_Range, 0, 8, allocator),
+					allocator  = allocator,
+				})
+				if e.id > max_id {
+					max_id = e.id
+				}
+				info.cold_loaded += 1
+				continue
+			}
 			seg_path := join_path(dir, e.name, allocator)
 			seg, sok := mapped_segment_open(seg_path, e.id, e.level, cfg.verify_on_open, allocator)
 			delete(seg_path, allocator)
@@ -418,6 +531,16 @@ shard_close :: proc(s: ^Shard) {
 		mapped_segment_close(&seg)
 	}
 	delete(s.segments)
+	for &cs in s.cold_segments {
+		cold_segment_destroy(&cs)
+	}
+	delete(s.cold_segments)
+	if len(s.opts.cold_url) > 0 {
+		delete(s.opts.cold_url, s.allocator)
+	}
+	if len(s.opts.cold_prefix) > 0 {
+		delete(s.opts.cold_prefix, s.allocator)
+	}
 	batch.batch_destroy(&s.memtable, s.allocator)
 	storage.scan_scratch_destroy(&s.scratch, s.allocator)
 	if len(s.dir) > 0 {
@@ -729,7 +852,8 @@ shard_drop_before :: proc(s: ^Shard, cutoff_ts_ns: i64) -> (dropped_segments: u3
 shard_stats :: proc(s: ^Shard) -> Shard_Stats {
 	st := Shard_Stats {
 		memtable_rows = u64(s.memtable.count),
-		segment_count = u32(len(s.segments)),
+		segment_count = u32(len(s.segments) + len(s.cold_segments)),
+		cold_count    = u32(len(s.cold_segments)),
 		min_ts_ns     = max(i64),
 		max_ts_ns     = min(i64),
 	}
@@ -750,6 +874,15 @@ shard_stats :: proc(s: ^Shard) -> Shard_Stats {
 		if seg.reader.header.row_count > 0 {
 			st.min_ts_ns = min(st.min_ts_ns, seg.reader.header.min_ts_ns)
 			st.max_ts_ns = max(st.max_ts_ns, seg.reader.header.max_ts_ns)
+		}
+	}
+
+	for cs in s.cold_segments {
+		st.total_segment_rows += cs.row_count
+		st.total_segment_bytes += cs.file_size
+		if cs.row_count > 0 {
+			st.min_ts_ns = min(st.min_ts_ns, cs.min_ts_ns)
+			st.max_ts_ns = max(st.max_ts_ns, cs.max_ts_ns)
 		}
 	}
 

@@ -11,8 +11,14 @@
 # Local data & scratch directories
 /data/
 *.kseg
+*.kmeta
+*.kcache
 *.wal
 *.tmp
+
+# Python
+__pycache__/
+*.pyc
 
 # Go
 /coverage.out

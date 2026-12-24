@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/rvcas/kiba/internal/cluster"
+	"github.com/rvcas/kiba/internal/coldstore"
 	"github.com/rvcas/kiba/internal/metrics"
 	"github.com/rvcas/kiba/internal/otlp"
 	"github.com/rvcas/kiba/internal/shard"
@@ -237,6 +238,35 @@ func registerAdminRoutes(mux *http.ServeMux, coord *cluster.Coordinator, guard f
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
+	}))
+
+	// POST /v1/admin/tier offloads eligible immutable segments across shards to cold object storage.
+	mux.HandleFunc("POST /v1/admin/tier", guard(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Minute))
+		body, err := readRequestBody(w, r, 1<<20)
+		if err != nil {
+			writeReadError(w, err)
+			return
+		}
+		var req struct {
+			OlderThanNS int64 `json:"older_than_ns"`
+			ForceAll    bool  `json:"force_all"`
+		}
+		if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
+			if err := json.Unmarshal(trimmed, &req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		} else {
+			req.ForceAll = true
+		}
+		perShard, err := coord.TierAll(req.OlderThanNS, req.ForceAll)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "tiered", "per_shard": perShard})
 	}))
 }
 
@@ -546,6 +576,13 @@ func main() {
 	rf := flag.Int("rf", 1, "Replication factor per virtual bucket (1..N)")
 	timeout := flag.Duration("timeout", 15*time.Second, "Per-shard RPC timeout")
 	uiReadonly := flag.Bool("ui-readonly", false, "Hide destructive admin actions and block unauthenticated /v1/admin/* requests")
+	coldProxyAddr := flag.String("cold-proxy-addr", "", "Optional loopback HTTP/1.1 object-store bridge address (e.g. 127.0.0.1:9200)")
+	coldDir := flag.String("cold-dir", "", "Local filesystem root for coldstore HTTP bridge (used when -s3-bucket is empty)")
+	s3Bucket := flag.String("s3-bucket", "", "S3/GCS/R2/MinIO bucket for coldstore HTTP bridge")
+	s3Prefix := flag.String("s3-prefix", "", "Optional object key prefix for coldstore S3 bucket")
+	s3Region := flag.String("s3-region", "", "AWS region for coldstore S3 bucket")
+	s3Endpoint := flag.String("s3-endpoint", "", "Custom S3 endpoint URL (for MinIO, GCS S3-interop, Cloudflare R2)")
+	s3PathStyle := flag.Bool("s3-path-style", false, "Use path-style S3 addressing (required for MinIO)")
 	flag.Parse()
 
 	var shardAddrs []string
@@ -583,6 +620,41 @@ func main() {
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      5 * time.Minute,
+			IdleTimeout:       120 * time.Second,
+		}
+	}
+
+	var coldSrv *http.Server
+	if *coldProxyAddr != "" {
+		var store coldstore.Store
+		switch {
+		case *s3Bucket != "":
+			s3s, serr := coldstore.NewS3Store(context.Background(), coldstore.S3Config{
+				Bucket:       *s3Bucket,
+				Prefix:       *s3Prefix,
+				Region:       *s3Region,
+				Endpoint:     *s3Endpoint,
+				UsePathStyle: *s3PathStyle,
+			})
+			if serr != nil {
+				log.Fatalf("coldstore S3 init failed: %v", serr)
+			}
+			store = s3s
+		case *coldDir != "":
+			fss, ferr := coldstore.NewFSStore(*coldDir)
+			if ferr != nil {
+				log.Fatalf("coldstore FS init failed: %v", ferr)
+			}
+			store = fss
+		default:
+			log.Fatalf("-cold-proxy-addr requires either -s3-bucket or -cold-dir")
+		}
+		coldSrv = &http.Server{
+			Addr:              *coldProxyAddr,
+			Handler:           coldstore.NewHTTPBridge(store),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       60 * time.Second,
+			WriteTimeout:      60 * time.Second,
 			IdleTimeout:       120 * time.Second,
 		}
 	}
@@ -634,6 +706,14 @@ func main() {
 			}
 		}()
 	}
+	if coldSrv != nil {
+		go func() {
+			log.Printf("kiba-gateway coldstore HTTP/Range bridge on %s", *coldProxyAddr)
+			if err := coldSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("coldstore bridge error: %v", err)
+			}
+		}()
+	}
 
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -641,6 +721,9 @@ func main() {
 	_ = srv.Shutdown(shutdownCtx)
 	if adminSrv != nil {
 		_ = adminSrv.Shutdown(shutdownCtx)
+	}
+	if coldSrv != nil {
+		_ = coldSrv.Shutdown(shutdownCtx)
 	}
 	if grpcSrv != nil {
 		done := make(chan struct{})

@@ -258,6 +258,33 @@ func (c *Coordinator) FlushAll() error {
 	return nil
 }
 
+// TierAll offloads eligible immutable .kseg segments to cold object storage across all shards in parallel.
+func (c *Coordinator) TierAll(olderThanNS int64, forceAll bool) ([]wire.TierColdResult, error) {
+	n := len(c.clients)
+	results := make([]wire.TierColdResult, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i, cl := range c.clients {
+		wg.Add(1)
+		go func(idx int, client *wire.ShardClient) {
+			defer wg.Done()
+			res, err := client.TierCold(olderThanNS, forceAll)
+			if err != nil {
+				errs[idx] = fmt.Errorf("shard %s: %w", client.Addr(), err)
+				return
+			}
+			results[idx] = res
+		}(i, cl)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return results, err
+		}
+	}
+	return results, nil
+}
+
 // CompactAll triggers L0 -> L1 compaction on every shard in parallel.
 func (c *Coordinator) CompactAll() ([]uint32, error) {
 	counts := make([]uint32, len(c.clients))

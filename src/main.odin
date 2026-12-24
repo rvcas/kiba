@@ -95,6 +95,46 @@ main :: proc() {
 					os.exit(1)
 				}
 				i += 2
+			case "--cold-url", "-cold-url":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
+				cfg.cold_url = os.args[i + 1]
+				i += 2
+			case "--cold-prefix", "-cold-prefix":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
+				cfg.cold_prefix = os.args[i + 1]
+				i += 2
+			case "--cold-after", "-cold-after":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
+				if os.args[i + 1] == "0" || os.args[i + 1] == "" {
+					cfg.cold_after_ns = 0
+				} else if ns, ok := kql.parse_duration_ns(os.args[i + 1]); ok && ns >= 0 {
+					cfg.cold_after_ns = ns
+				} else {
+					fmt.eprintfln("kiba-engine serve: invalid --cold-after value %q", os.args[i + 1])
+					os.exit(1)
+				}
+				i += 2
+			case "--cold-cache-bytes", "-cold-cache-bytes":
+				if i + 1 >= len(os.args) {
+					fmt.eprintfln("kiba-engine serve: missing value for %s", arg)
+					os.exit(1)
+				}
+				v, ok := strconv.parse_u64(os.args[i + 1])
+				if !ok {
+					fmt.eprintfln("kiba-engine serve: invalid --cold-cache-bytes value %q", os.args[i + 1])
+					os.exit(1)
+				}
+				cfg.cold_cache_bytes = v
+				i += 2
 			case:
 				fmt.eprintfln("kiba-engine serve: unknown flag %q", arg)
 				os.exit(1)

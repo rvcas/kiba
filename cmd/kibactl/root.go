@@ -293,11 +293,42 @@ func newAdminCmd(opts *cliOptions) *cobra.Command {
 	}
 	drainCmd.Flags().IntVar(&targetShards, "target-shards", 0, "Target shard count after draining departing shards")
 
+	var (
+		tierAll       bool
+		tierOlderThan time.Duration
+	)
+	tierCmd := &cobra.Command{
+		Use:   "tier",
+		Short: "Offload eligible immutable segments to cold object storage",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			var olderNS int64
+			if !tierAll && tierOlderThan > 0 {
+				olderNS = time.Now().Add(-tierOlderThan).UnixNano()
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"older_than_ns": olderNS,
+				"force_all":     tierAll || tierOlderThan <= 0,
+			})
+			data, code, err := opts.doJSON(http.MethodPost, "/v1/admin/tier", payload, "application/json", true)
+			if err != nil {
+				return err
+			}
+			if code < 200 || code >= 300 {
+				return fmt.Errorf("tier failed (HTTP %d): %s", code, strings.TrimSpace(string(data)))
+			}
+			_, _ = cmd.OutOrStdout().Write(append(bytes.TrimSpace(data), '\n'))
+			return nil
+		},
+	}
+	tierCmd.Flags().BoolVar(&tierAll, "all", false, "Offload all immutable segments regardless of age")
+	tierCmd.Flags().DurationVar(&tierOlderThan, "older-than", 0, "Offload segments older than this duration (e.g. 24h)")
+
 	admin.AddCommand(
 		simpleAdmin("flush", "Flush memtables across all shards", "/v1/admin/flush"),
 		simpleAdmin("compact", "Compact L0 segments across all shards", "/v1/admin/compact"),
 		simpleAdmin("rebalance", "Rebalance virtual buckets and repair HA replicas", "/v1/admin/rebalance"),
 		drainCmd,
+		tierCmd,
 	)
 	return admin
 }

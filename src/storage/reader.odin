@@ -85,7 +85,9 @@ is_pow2_u32 :: proc(v: u32) -> bool {
 }
 
 // segment_open validates a .kseg v1 byte buffer and initializes zero-copy typed views over all sections.
-segment_open :: proc(raw: []u8, verify_checksum := true) -> (r: Segment_Reader, ok: bool) {
+// When validate_data_sections is false, data-plane scans (like sparse_offsets monotonicity) are skipped
+// so metadata-only sparse cold segments can be opened before hydrating surviving granules.
+segment_open :: proc(raw: []u8, verify_checksum := true, validate_data_sections := true) -> (r: Segment_Reader, ok: bool) {
 	if len(raw) < size_of(Segment_Header) {
 		return {}, false
 	}
@@ -208,14 +210,16 @@ segment_open :: proc(raw: []u8, verify_checksum := true) -> (r: Segment_Reader, 
 	}
 
 	// Validate sparse_offsets monotonicity and bounds.
-	sparse_len := u32(len(r.sparse_data))
-	prev_sp: u32 = 0
-	for i := 0; i <= n; i += 1 {
-		off := r.sparse_offsets[i]
-		if off < prev_sp || off > sparse_len {
-			return {}, false
+	if validate_data_sections {
+		sparse_len := u32(len(r.sparse_data))
+		prev_sp: u32 = 0
+		for i := 0; i <= n; i += 1 {
+			off := r.sparse_offsets[i]
+			if off < prev_sp || off > sparse_len {
+				return {}, false
+			}
+			prev_sp = off
 		}
-		prev_sp = off
 	}
 
 	// Validate every promoted column descriptor and its interior tables.

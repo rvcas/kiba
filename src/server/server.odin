@@ -34,6 +34,7 @@ Wire_Op :: enum u8 {
 	Export_Vbuckets     = 0x08,
 	Prune_Vbuckets      = 0x09,
 	Vbucket_Digests     = 0x0A,
+	Tier_Cold           = 0x0B,
 
 	Pong                = 0x81,
 	Ingest_Ack          = 0x82,
@@ -44,6 +45,7 @@ Wire_Op :: enum u8 {
 	Export_Ack          = 0x87,
 	Prune_Ack           = 0x88,
 	Vbucket_Digests_Ack = 0x89,
+	Tier_Cold_Ack       = 0x8A,
 	Error               = 0xFF,
 }
 
@@ -71,7 +73,7 @@ Wire_Pong_Payload :: struct #packed {
 
 #assert(size_of(Wire_Pong_Payload) == 56)
 
-// Server_Config configures the durable shard server, background maintenance, and retention policy.
+// Server_Config configures the durable shard server, background maintenance, cold tiering, and retention policy.
 Server_Config :: struct {
 	addr:                 string,
 	data_dir:             string,
@@ -79,6 +81,10 @@ Server_Config :: struct {
 	flush_interval_ns:    i64, // 0 = size-based flush only
 	compact_l0_threshold: int, // 0 = manual only; >=2 triggers background L0->L1 compaction
 	retention_ns:         i64, // 0 = keep forever; >0 drops segments with max_ts_ns < now - retention_ns
+	cold_url:             string,
+	cold_prefix:          string,
+	cold_after_ns:        i64,
+	cold_cache_bytes:     u64,
 }
 
 @(private)
@@ -535,7 +541,28 @@ handle_connection :: proc(t: ^thread.Thread) {
 				if !send_frame(client, .Prune_Ack, ack[:]) { return }
 			}
 
-		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Vbucket_Digests_Ack, .Error:
+		case .Tier_Cold:
+			if body_len < 9 {
+				if !send_error(client, "truncated TIER_COLD payload") { return }
+				shrink_buf_if_large(&req_buf)
+				continue
+			}
+			older_than_ns := i64(intrinsics.unaligned_load((^i64le)(raw_data(req_buf))))
+			force_all := req_buf[8] != 0
+
+			sync.rw_mutex_lock(&srv.rw)
+			n_tiered, b_tiered, tok := shard.shard_tier_cold(srv.sh, older_than_ns, force_all)
+			sync.rw_mutex_unlock(&srv.rw)
+			if !tok {
+				if !send_error(client, "shard_tier_cold failed (is --cold-url configured?)") { return }
+			} else {
+				ack: [12]u8
+				intrinsics.unaligned_store((^u32le)(&ack[0]), u32le(n_tiered))
+				intrinsics.unaligned_store((^u64le)(&ack[4]), u64le(b_tiered))
+				if !send_frame(client, .Tier_Cold_Ack, ack[:]) { return }
+			}
+
+		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Vbucket_Digests_Ack, .Tier_Cold_Ack, .Error:
 			if !send_error(client, "unexpected response opcode from client") { return }
 
 		case:
@@ -548,7 +575,7 @@ handle_connection :: proc(t: ^thread.Thread) {
 }
 
 // maintenance_loop runs periodic time-based memtable flushes, automatic L0->L1 compaction,
-// and O(1) TTL retention drops without blocking normal queries unless mutating segment lists.
+// automatic cold object-storage tiering, and O(1) TTL retention drops.
 @(private)
 maintenance_loop :: proc(t: ^thread.Thread) {
 	srv := (^Server)(t.data)
@@ -561,11 +588,14 @@ maintenance_loop :: proc(t: ^thread.Thread) {
 		now_ns := time.time_to_unix_nano(time.now())
 		has_cutoff := srv.cfg.retention_ns > 0 && now_ns >= min(i64) + srv.cfg.retention_ns
 		cutoff := now_ns - srv.cfg.retention_ns if has_cutoff else min(i64)
+		has_cold_cutoff := len(srv.cfg.cold_url) > 0 && srv.cfg.cold_after_ns > 0 && now_ns > srv.cfg.cold_after_ns
+		cold_cutoff := now_ns - srv.cfg.cold_after_ns if has_cold_cutoff else min(i64)
 
-		// 1. Check whether periodic flush, auto-compaction, or TTL drop is needed under a quick shared lock.
+		// 1. Check whether periodic flush, auto-compaction, cold tiering, or TTL drop is needed under a quick shared lock.
 		need_flush := false
 		need_compact := false
 		need_ttl := false
+		need_cold := false
 
 		sync.rw_mutex_shared_lock(&srv.rw)
 		st := shard.shard_stats(srv.sh)
@@ -583,9 +613,17 @@ maintenance_loop :: proc(t: ^thread.Thread) {
 				}
 			}
 		}
+		if has_cold_cutoff {
+			for seg in srv.sh.segments {
+				if seg.reader.header.max_ts_ns <= cold_cutoff {
+					need_cold = true
+					break
+				}
+			}
+		}
 		sync.rw_mutex_shared_unlock(&srv.rw)
 
-		if !need_flush && !need_compact && !need_ttl {
+		if !need_flush && !need_compact && !need_ttl && !need_cold {
 			continue
 		}
 
@@ -604,6 +642,12 @@ maintenance_loop :: proc(t: ^thread.Thread) {
 			}
 			if l0_count >= srv.cfg.compact_l0_threshold {
 				_, _ = shard.shard_compact_l0(srv.sh)
+			}
+		}
+		if need_cold && has_cold_cutoff {
+			n_t, b_t, tok := shard.shard_tier_cold(srv.sh, cold_cutoff, false)
+			if tok && n_t > 0 {
+				fmt.printfln("kiba-engine cold-tier: offloaded %d segments (%d bytes)", n_t, b_t)
 			}
 		}
 		if need_ttl && has_cutoff {
@@ -627,6 +671,12 @@ run_shard_server :: proc(cfg: Server_Config) -> bool {
 
 	opts := shard.shard_options_default()
 	opts.sync_mode = cfg.sync_mode
+	opts.cold_url = cfg.cold_url
+	opts.cold_prefix = cfg.cold_prefix
+	opts.cold_after_ns = cfg.cold_after_ns
+	if cfg.cold_cache_bytes > 0 {
+		opts.cold_cache_bytes = cfg.cold_cache_bytes
+	}
 	sh, info, sh_ok := shard.shard_open(cfg.data_dir, opts)
 	if !sh_ok {
 		fmt.eprintfln("kiba-engine serve: failed to open shard at %s", cfg.data_dir)
