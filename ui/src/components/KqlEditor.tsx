@@ -62,6 +62,28 @@ const kqlHighlight = HighlightStyle.define([
     { tag: tags.variableName, color: 'var(--color-ink)' },
 ]);
 
+// Override CodeMirror's unlayered baseTheme defaults (which set caret/cursor to black and beat @layer components).
+const kqlEditorTheme = EditorView.theme({
+    '&': {
+        backgroundColor: 'transparent',
+        color: 'var(--kiba-ink)',
+    },
+    '&.cm-focused': {
+        outline: 'none',
+    },
+    '.cm-content': {
+        caretColor: 'var(--kiba-accent)',
+    },
+    '.cm-cursor, .cm-dropCursor': {
+        borderLeftColor: 'var(--kiba-accent)',
+        borderLeftWidth: '2px',
+    },
+    '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
+        {
+            backgroundColor: 'var(--kiba-accent-soft)',
+        },
+});
+
 const STATIC_COMPLETIONS: readonly Completion[] = [
     { label: '==', type: 'operator', detail: 'equals' },
     { label: '!=', type: 'operator', detail: 'not equals' },
@@ -185,6 +207,7 @@ export function KqlEditor({
                 history(),
                 autocompletion({ override: [kqlCompletions], activateOnTyping: true }),
                 keymap.of([...completionKeymap, ...defaultKeymap, ...historyKeymap]),
+                kqlEditorTheme,
                 kqlLanguage,
                 syntaxHighlighting(kqlHighlight),
                 EditorView.lineWrapping,
