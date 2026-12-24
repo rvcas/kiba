@@ -74,8 +74,8 @@ build-operator-release:
     mkdir -p {{bin_dir}}
     cd deploy/operator && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../{{operator_bin}} ./cmd/kiba-operator
 
-# Run all unit test suites (Odin engine, Go services/SDK, K8s operator, and TS/Python SDKs)
-test: test-engine test-services test-operator test-sdks
+# Run all unit test suites (Odin engine, Go services/SDK, and K8s operator)
+test: test-engine test-services test-operator
 
 # Run Odin engine tests across all packages
 test-engine:
@@ -88,11 +88,6 @@ test-services:
 # Run Kubernetes operator tests
 test-operator:
     cd deploy/operator && go test -race -count=1 ./...
-
-# Run TypeScript and Python KPLN v1 SDK parity & client tests
-test-sdks:
-    cd sdk/typescript && node --experimental-strip-types --test test/kplan.test.ts
-    cd sdk/python && python3 -m unittest discover -s tests -v
 
 # Build Odin engine and run live 3-shard Go gateway <-> Odin shard cluster integration tests
 test-cluster: build-engine

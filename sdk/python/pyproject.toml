@@ -1,6 +1,0 @@
-[project]
-name = "kiba-kplan"
-version = "0.1.0"
-description = "Zero-dependency Python SDK for Kiba's canonical KPLN v1 binary query plan IR"
-license = {text = "Apache-2.0"}
-requires-python = ">=3.10"

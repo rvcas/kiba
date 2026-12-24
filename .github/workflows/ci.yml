@@ -112,7 +112,7 @@ jobs:
           go mod verify
           cd deploy/operator && go mod verify
 
-      - name: Unit tests (Odin memory-tracked + Go -race + Operator -race + TS/Python SDKs)
+      - name: Unit tests (Odin memory-tracked + Go -race + Operator -race)
         run: just test
 
       - name: Live 3-shard Go gateway <-> Odin shard cluster integration test
