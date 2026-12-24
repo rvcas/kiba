@@ -42,6 +42,13 @@ gateway:
     type: ClusterIP
     port: 8080
     grpcPort: 4317
+  auth:
+    existingSecret: "" # Secret holding optional ingest-token, query-token, admin-token keys
+    ingestTokenKey: "ingest-token"
+    queryTokenKey: "query-token"
+    adminTokenKey: "admin-token"
+    uiReadonly: false
+    adminPort: 0 # >0 exposes /v1/admin/* on a dedicated internal port only
   resources:
     requests:
       cpu: "250m"

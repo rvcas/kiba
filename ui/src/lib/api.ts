@@ -116,6 +116,14 @@ export interface TailFilters {
     q?: string;
 }
 
+export function storedApiToken(): string {
+    try {
+        return localStorage.getItem('kiba-token')?.trim() ?? '';
+    } catch {
+        return '';
+    }
+}
+
 export function buildTailUrl(filters: TailFilters): string {
     const params = new URLSearchParams();
     if (filters.service?.trim()) params.set('service', filters.service.trim());
@@ -123,12 +131,23 @@ export function buildTailUrl(filters: TailFilters): string {
     if (filters.min_sev && filters.min_sev > 0) params.set('min_sev', String(filters.min_sev));
     if (filters.trace_id?.trim()) params.set('trace_id', filters.trace_id.trim());
     if (filters.q?.trim()) params.set('q', filters.q.trim());
+    const tok = storedApiToken();
+    if (tok) params.set('token', tok);
     const qs = params.toString();
     return qs ? `/v1/tail?${qs}` : '/v1/tail';
 }
 
 async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
-    const resp = await fetch(url, init);
+    const tok = storedApiToken();
+    let reqInit = init;
+    if (tok) {
+        const headers = new Headers(init?.headers);
+        if (!headers.has('Authorization')) {
+            headers.set('Authorization', `Bearer ${tok}`);
+        }
+        reqInit = { ...init, headers };
+    }
+    const resp = await fetch(url, reqInit);
     const text = await resp.text();
     let parsed: unknown = null;
     if (text.trim().length > 0) {

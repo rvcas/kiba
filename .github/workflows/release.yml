@@ -17,7 +17,7 @@ permissions:
 
 env:
   ODIN_VERSION: dev-2026-12
-  GO_VERSION: "1.24"
+  GO_VERSION: "1.26"
   REGISTRY: ghcr.io
 
 jobs:
@@ -104,6 +104,7 @@ jobs:
           mkdir -p dist/kiba
           ~/.local/odin/odin build src -out:dist/kiba/kiba-engine -o:speed -no-bounds-check
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/kiba/kiba-gateway ./cmd/kiba-gateway
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/kiba/kibactl ./cmd/kibactl
           (cd deploy/operator && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../dist/kiba/kiba-operator ./cmd/kiba-operator)
           cp LICENSE README.md dist/kiba/
           tar -C dist -czf "dist/kiba-${{ steps.meta.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz" kiba
@@ -116,8 +117,52 @@ jobs:
           name: kiba-linux-${{ matrix.arch }}
           path: dist/*.tar.gz
 
-  package-helm:
-    name: Package Helm Chart
+  build-kibactl:
+    name: Build kibactl (${{ matrix.os }}/${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+          - os: linux
+            arch: arm64
+          - os: darwin
+            arch: amd64
+          - os: darwin
+            arch: arm64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build kibactl archive
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          OUT="dist/kibactl-${TAG}-${{ matrix.os }}-${{ matrix.arch }}"
+          mkdir -p "${OUT}"
+          CGO_ENABLED=0 GOOS="${{ matrix.os }}" GOARCH="${{ matrix.arch }}" \
+            go build -trimpath -ldflags="-s -w" -o "${OUT}/kibactl" ./cmd/kibactl
+          cp LICENSE README.md "${OUT}/"
+          tar -C dist -czf "${OUT}.tar.gz" "kibactl-${TAG}-${{ matrix.os }}-${{ matrix.arch }}"
+          rm -rf "${OUT}"
+          ls -lh dist/
+
+      - name: Upload kibactl archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: kibactl-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  package-and-push-helm:
+    name: Package & Push Helm OCI Chart
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -126,14 +171,19 @@ jobs:
       - name: Setup Helm
         uses: azure/setup-helm@v4
 
-      - name: Package chart
+      - name: Lint, package, and push Helm chart to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           mkdir -p dist
           helm lint deploy/helm/kiba
           helm package deploy/helm/kiba --version "${VER}" --app-version "${VER}" --destination dist
+          echo "${GITHUB_TOKEN}" | helm registry login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
+          helm push dist/*.tgz "oci://${{ env.REGISTRY }}/${OWNER_LOWER}/charts"
 
       - name: Upload Helm archive
         uses: actions/upload-artifact@v4
@@ -189,14 +239,28 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: [build-binaries, package-helm, publish-containers]
+    needs: [build-binaries, build-kibactl, package-and-push-helm, publish-containers]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all release artifacts
+      - name: Download Linux bundle artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: kiba-linux-*
           path: release-assets
           merge-multiple: true
+
+      - name: Download kibactl artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kibactl-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download Helm chart artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kiba-helm
+          path: release-assets
 
       - name: Generate SHA256SUMS
         working-directory: release-assets

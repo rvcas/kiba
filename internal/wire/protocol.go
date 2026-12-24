@@ -47,6 +47,7 @@ const (
 	OpVBucketDigests Op = 0x0A
 	OpTierCold       Op = 0x0B
 	OpListFields     Op = 0x0C
+	OpTailPoll       Op = 0x0D
 
 	OpPong              Op = 0x81
 	OpIngestAck         Op = 0x82
@@ -59,6 +60,7 @@ const (
 	OpVBucketDigestsAck Op = 0x89
 	OpTierColdAck       Op = 0x8A
 	OpFieldsAck         Op = 0x8B
+	OpTailPollAck       Op = 0x8C
 	OpError             Op = 0xFF
 )
 
@@ -437,7 +439,7 @@ func (c *ShardClient) releaseConn(conn net.Conn) {
 
 func isIdempotentOp(op Op) bool {
 	switch op {
-	case OpPing, OpQueryPlan, OpQueryDSL, OpVBucketCounts, OpVBucketDigests, OpExportVBuckets, OpListFields, OpFlush, OpCompact:
+	case OpPing, OpQueryPlan, OpQueryDSL, OpVBucketCounts, OpVBucketDigests, OpExportVBuckets, OpListFields, OpTailPoll, OpFlush, OpCompact:
 		return true
 	default:
 		// Never retry OpIngestBatch or OpPruneVBuckets after writing.
@@ -805,6 +807,121 @@ func (c *ShardClient) ListFields() ([]FieldSummary, error) {
 		})
 	}
 	return out, nil
+}
+
+// DecodeKV decodes Kiba's flat little-endian binary KV payload (inverse of EncodeKV).
+func DecodeKV(data []byte) (map[string]any, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	r := &byteReader{b: data}
+	count, err := r.u16()
+	if err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	out := make(map[string]any, count)
+	for i := uint16(0); i < count; i++ {
+		k, err := r.str16()
+		if err != nil {
+			return nil, err
+		}
+		tb, err := r.u8()
+		if err != nil {
+			return nil, err
+		}
+		switch tb {
+		case 0: // Null
+			out[k] = nil
+		case 1: // Bool
+			bv, err := r.u8()
+			if err != nil {
+				return nil, err
+			}
+			out[k] = bv != 0
+		case 2: // Int64
+			uv, err := r.u64()
+			if err != nil {
+				return nil, err
+			}
+			out[k] = int64(uv)
+		case 3: // Float64
+			fv, err := r.f64()
+			if err != nil {
+				return nil, err
+			}
+			out[k] = fv
+		case 4: // String
+			slen, err := r.u32()
+			if err != nil {
+				return nil, err
+			}
+			sb, err := r.bytes(int(slen))
+			if err != nil {
+				return nil, err
+			}
+			out[k] = string(sb)
+		default:
+			return nil, fmt.Errorf("unknown KV value type %d", tb)
+		}
+	}
+	return out, nil
+}
+
+// TailPoll fetches newly ingested events with sequence > sinceSeq from one Odin shard's
+// bounded Live Tail ring buffer. Passing maxEvents=0 returns only the shard's latestSeq cursor.
+func (c *ShardClient) TailPoll(sinceSeq uint64, maxEvents uint32) (uint64, []IngestEvent, error) {
+	var req [12]byte
+	binary.LittleEndian.PutUint64(req[0:8], sinceSeq)
+	binary.LittleEndian.PutUint32(req[8:12], maxEvents)
+	op, _, body, err := c.roundTripFull(OpTailPoll, 0, req[:], 5*time.Second)
+	if err != nil {
+		return sinceSeq, nil, err
+	}
+	if op != OpTailPollAck {
+		return sinceSeq, nil, fmt.Errorf("unexpected opcode 0x%02x for TAIL_POLL", op)
+	}
+	if len(body) < 12 {
+		return sinceSeq, nil, errors.New("malformed TAIL_POLL_ACK")
+	}
+	latestSeq := binary.LittleEndian.Uint64(body[0:8])
+	count := binary.LittleEndian.Uint32(body[8:12])
+	if count == 0 {
+		return latestSeq, nil, nil
+	}
+	pos := 12
+	out := make([]IngestEvent, 0, count)
+	for i := uint32(0); i < count; i++ {
+		if pos+walRowHeaderSize > len(body) {
+			return latestSeq, out, io.ErrUnexpectedEOF
+		}
+		hdr := body[pos : pos+walRowHeaderSize]
+		pos += walRowHeaderSize
+		plen := int(binary.LittleEndian.Uint32(hdr[20:24]))
+		if plen < 0 || plen > len(body)-pos {
+			return latestSeq, out, io.ErrUnexpectedEOF
+		}
+		kvBytes := body[pos : pos+plen]
+		pos += plen
+
+		attrs, err := DecodeKV(kvBytes)
+		if err != nil {
+			continue
+		}
+		ev := IngestEvent{
+			TimestampNS: int64(binary.LittleEndian.Uint64(hdr[0:8])),
+			ShardKey:    binary.LittleEndian.Uint64(hdr[8:16]),
+			Kind:        EventKind(hdr[16]),
+			Severity:    hdr[17],
+			Attrs:       attrs,
+		}
+		copy(ev.TraceID[:], hdr[24:40])
+		copy(ev.SpanID[:], hdr[40:48])
+		out = append(out, ev)
+	}
+	return latestSeq, out, nil
 }
 
 // VBucketCounts returns per-vbucket [0..64) row counts stored on this shard.

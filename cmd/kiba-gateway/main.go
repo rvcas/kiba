@@ -37,8 +37,11 @@ var errBodyTooLarge = errors.New("request body exceeds maximum allowed size")
 type gatewayConfig struct {
 	uiReadonly         bool
 	adminToken         string
+	ingestToken        string
+	queryToken         string
 	disablePublicAdmin bool
 	tailHub            *tail.Hub
+	tailPump           *cluster.TailPump
 }
 
 type jsonEvent struct {
@@ -153,14 +156,81 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func parseTokenSet(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func tokensMatch(allowed []string, candidate string) bool {
+	if candidate == "" {
+		return false
+	}
+	matched := false
+	for _, tok := range allowed {
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
+			matched = true
+		}
+	}
+	return matched
+}
+
+func extractRequestToken(r *http.Request, allowQueryParam bool) string {
+	auth := r.Header.Get("Authorization")
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		if tok := strings.TrimSpace(auth[7:]); tok != "" {
+			return tok
+		}
+	}
+	if key := strings.TrimSpace(r.Header.Get("X-API-Key")); key != "" {
+		return key
+	}
+	if allowQueryParam {
+		if tok := strings.TrimSpace(r.URL.Query().Get("token")); tok != "" {
+			return tok
+		}
+	}
+	return ""
+}
+
+func makeTokenGuard(tokens []string, scope string, allowQueryParam bool) func(http.HandlerFunc) http.HandlerFunc {
+	if len(tokens) == 0 {
+		return func(next http.HandlerFunc) http.HandlerFunc { return next }
+	}
+	return func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			tok := extractRequestToken(r, allowQueryParam)
+			if tok == "" {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="kiba"`)
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing " + scope + " bearer token or X-API-Key"})
+				return
+			}
+			if !tokensMatch(tokens, tok) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="kiba"`)
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid " + scope + " token"})
+				return
+			}
+			next(w, r)
+		}
+	}
+}
+
 func makeAdminGuard(cfg gatewayConfig) func(http.HandlerFunc) http.HandlerFunc {
+	allowed := parseTokenSet(cfg.adminToken)
 	return func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if cfg.disablePublicAdmin {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin endpoints are disabled on this listener"})
 				return
 			}
-			if cfg.adminToken != "" {
+			if len(allowed) > 0 {
 				auth := r.Header.Get("Authorization")
 				if !strings.HasPrefix(auth, "Bearer ") {
 					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing bearer admin token"})
@@ -171,7 +241,7 @@ func makeAdminGuard(cfg gatewayConfig) func(http.HandlerFunc) http.HandlerFunc {
 					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing bearer admin token"})
 					return
 				}
-				if subtle.ConstantTimeCompare([]byte(tok), []byte(cfg.adminToken)) != 1 {
+				if !tokensMatch(allowed, tok) {
 					writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid admin token"})
 					return
 				}
@@ -292,6 +362,9 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 		reg = metrics.NewRegistry()
 	}
 	mux := http.NewServeMux()
+	ingestGuard := makeTokenGuard(parseTokenSet(cfg.ingestToken), "ingest", false)
+	queryGuard := makeTokenGuard(parseTokenSet(cfg.queryToken), "query", false)
+	tailQueryGuard := makeTokenGuard(parseTokenSet(cfg.queryToken), "query", true)
 
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{
@@ -338,7 +411,7 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 	})
 
 	// POST /v1/ingest accepts either a JSON array of events or newline-delimited JSON (NDJSON).
-	mux.HandleFunc("POST /v1/ingest", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/ingest", ingestGuard(func(w http.ResponseWriter, r *http.Request) {
 		body, err := readRequestBody(w, r, 64<<20)
 		if err != nil {
 			reg.RecordIngest("kiba", 0, err)
@@ -394,16 +467,18 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 			return
 		}
 		reg.RecordIngest("kiba", res.TotalWritten, nil)
-		cfg.tailHub.Publish(wireEvents)
+		if cfg.tailPump == nil {
+			cfg.tailHub.Publish(wireEvents)
+		}
 		writeJSON(w, http.StatusOK, res)
-	})
+	}))
 
 	handleOTLP := func(
 		protocol string,
 		decodeJSON func([]byte) ([]wire.IngestEvent, error),
 		decodeProto func([]byte) ([]wire.IngestEvent, error),
 	) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
+		return ingestGuard(func(w http.ResponseWriter, r *http.Request) {
 			isProto := otlp.IsProtobufContentType(r.Header.Get("Content-Type"))
 			body, err := readRequestBody(w, r, 64<<20)
 			if err != nil {
@@ -430,7 +505,9 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 					return
 				}
 				reg.RecordIngest(protocol, res.TotalWritten, nil)
-				cfg.tailHub.Publish(events)
+				if cfg.tailPump == nil {
+					cfg.tailHub.Publish(events)
+				}
 			}
 			if isProto {
 				// Empty Export*ServiceResponse protobuf message (0 bytes = full success).
@@ -439,7 +516,7 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"partialSuccess": map[string]any{}})
-		}
+		})
 	}
 
 	// OpenTelemetry OTLP/HTTP endpoints supporting both application/x-protobuf and application/json (+ gzip).
@@ -461,7 +538,7 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 	}
 
 	// POST /v1/query accepts raw KQL DSL (text/plain) or {"dsl":"...", "now_ns":...}.
-	mux.HandleFunc("POST /v1/query", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/query", queryGuard(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		body, err := readRequestBody(w, r, 1<<20)
 		if err != nil {
@@ -501,10 +578,10 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 		}
 		reg.RecordQuery("dsl", time.Since(start), resp.MatchedRows, resp.Stats, nil)
 		writeJSON(w, http.StatusOK, resp)
-	})
+	}))
 
 	// POST /v1/query/plan accepts canonical KPLN v1 binary plans directly from SDKs (zero parsing!).
-	mux.HandleFunc("POST /v1/query/plan", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/query/plan", queryGuard(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		planBytes, err := readRequestBody(w, r, 1<<20)
 		if err != nil {
@@ -525,12 +602,12 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 		}
 		reg.RecordQuery("plan", time.Since(start), resp.MatchedRows, resp.Stats, nil)
 		writeJSON(w, http.StatusOK, resp)
-	})
+	}))
 
 	registerAdminRoutes(mux, coord, makeAdminGuard(cfg))
 
 	// GET /v1/ui/status returns live shard health, 64-vbucket placement ring, gateway counters, and UI read-only mode.
-	mux.HandleFunc("GET /v1/ui/status", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /v1/ui/status", queryGuard(func(w http.ResponseWriter, _ *http.Request) {
 		shards := coord.HealthWithTimeout(1 * time.Second)
 		healthy := make([]bool, len(shards))
 		allHealthy := true
@@ -564,10 +641,10 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 			"ring":               ring,
 			"metrics":            reg.Snapshot(),
 		})
-	})
+	}))
 
 	// GET /v1/fields returns read-only observed-field metadata harvested from segments and memtable.
-	mux.HandleFunc("GET /v1/fields", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /v1/fields", queryGuard(func(w http.ResponseWriter, _ *http.Request) {
 		fields, err := coord.Fields()
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -577,10 +654,10 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 			fields = []wire.FieldSummary{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"fields": fields})
-	})
+	}))
 
 	// GET /v1/tail streams newly ingested events in real time via Server-Sent Events (SSE).
-	mux.HandleFunc("GET /v1/tail", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /v1/tail", tailQueryGuard(func(w http.ResponseWriter, r *http.Request) {
 		if cfg.tailHub == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "live tail is not enabled"})
 			return
@@ -616,6 +693,9 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 
 		ch, cancel := cfg.tailHub.Subscribe(filter)
 		defer cancel()
+		if cfg.tailPump != nil {
+			cfg.tailPump.EnsureSynced()
+		}
 
 		_, _ = io.WriteString(w, ": connected\n\nevent: ready\ndata: {}\n\n")
 		flusher.Flush()
@@ -645,7 +725,7 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 				flusher.Flush()
 			}
 		}
-	})
+	}))
 
 	// Embedded Vite+ React observability workbench served at GET / (zero external runtime deps).
 	mux.Handle("GET /", ui.Handler())
@@ -657,7 +737,9 @@ func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	grpcAddr := flag.String("grpc-addr", ":4317", "OTLP/gRPC listen address (empty disables gRPC server)")
 	adminAddr := flag.String("admin-addr", "", "Optional dedicated HTTP listen address for /v1/admin/* (disables admin routes on -addr)")
-	adminToken := flag.String("admin-token", os.Getenv("KIBA_ADMIN_TOKEN"), "Optional bearer token required for POST /v1/admin/* (falls back to KIBA_ADMIN_TOKEN)")
+	adminToken := flag.String("admin-token", os.Getenv("KIBA_ADMIN_TOKEN"), "Optional bearer token(s) (comma-separated) required for POST /v1/admin/* (env KIBA_ADMIN_TOKEN)")
+	ingestToken := flag.String("ingest-token", os.Getenv("KIBA_INGEST_TOKEN"), "Optional bearer/API-key token(s) (comma-separated) required for ingest endpoints & OTLP/gRPC (env KIBA_INGEST_TOKEN)")
+	queryToken := flag.String("query-token", os.Getenv("KIBA_QUERY_TOKEN"), "Optional bearer/API-key token(s) (comma-separated) required for query, fields, status & tail (env KIBA_QUERY_TOKEN)")
 	shardsFlag := flag.String("shards", "127.0.0.1:9100", "Comma-separated Odin shard host:port addresses")
 	rf := flag.Int("rf", 1, "Replication factor per virtual bucket (1..N)")
 	timeout := flag.Duration("timeout", 15*time.Second, "Per-shard RPC timeout")
@@ -684,15 +766,22 @@ func main() {
 	}
 	defer coord.Close()
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	reg := metrics.NewRegistry()
 	tailHub := tail.NewHub()
+	tailPump := coord.StartTailPump(ctx, tailHub, 100*time.Millisecond)
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: newHTTPHandlerWithConfig(coord, reg, gatewayConfig{
 			uiReadonly:         *uiReadonly,
 			adminToken:         *adminToken,
+			ingestToken:        *ingestToken,
+			queryToken:         *queryToken,
 			disablePublicAdmin: *adminAddr != "",
 			tailHub:            tailHub,
+			tailPump:           tailPump,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -757,24 +846,21 @@ func main() {
 			log.Fatalf("OTLP/gRPC listen %s failed: %v", *grpcAddr, err)
 		}
 		grpcLis = lis
-		grpcSrv = otlp.NewGRPCServer(func(protocol string, events []wire.IngestEvent) error {
+		grpcSrv = otlp.NewGRPCServerWithAuth(func(protocol string, events []wire.IngestEvent) error {
 			res, err := coord.Ingest(events)
 			if err != nil {
 				reg.RecordIngest(protocol, 0, err)
 				return err
 			}
 			reg.RecordIngest(protocol, res.TotalWritten, nil)
-			tailHub.Publish(events)
 			return nil
-		})
+		}, parseTokenSet(*ingestToken))
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	go func() {
-		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d grpc-addr=%q ui-readonly=%v admin-addr=%q admin-auth=%v",
-			*addr, shardAddrs, coord.ReplicationFactor(), *grpcAddr, *uiReadonly, *adminAddr, *adminToken != "")
+		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d grpc-addr=%q ui-readonly=%v admin-addr=%q ingest-auth=%v query-auth=%v admin-auth=%v tail=shard-backed",
+			*addr, shardAddrs, coord.ReplicationFactor(), *grpcAddr, *uiReadonly, *adminAddr,
+			len(parseTokenSet(*ingestToken)) > 0, len(parseTokenSet(*queryToken)) > 0, len(parseTokenSet(*adminToken)) > 0)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}

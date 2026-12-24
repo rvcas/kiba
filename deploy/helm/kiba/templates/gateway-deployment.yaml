@@ -39,11 +39,43 @@ spec:
             - "{{ include "kiba.shardEndpoints" . }}"
             - "-rf"
             - "{{ .Values.engine.replicationFactor }}"
+            {{- if .Values.gateway.auth.uiReadonly }}
+            - "-ui-readonly"
+            {{- end }}
+            {{- if and .Values.gateway.auth.adminPort (gt (int .Values.gateway.auth.adminPort) 0) }}
+            - "-admin-addr"
+            - ":{{ .Values.gateway.auth.adminPort }}"
+            {{- end }}
+          {{- if .Values.gateway.auth.existingSecret }}
+          env:
+            - name: KIBA_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.auth.existingSecret }}
+                  key: {{ .Values.gateway.auth.ingestTokenKey | default "ingest-token" }}
+                  optional: true
+            - name: KIBA_QUERY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.auth.existingSecret }}
+                  key: {{ .Values.gateway.auth.queryTokenKey | default "query-token" }}
+                  optional: true
+            - name: KIBA_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.auth.existingSecret }}
+                  key: {{ .Values.gateway.auth.adminTokenKey | default "admin-token" }}
+                  optional: true
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.gateway.service.port }}
             - name: otlp-grpc
               containerPort: {{ .Values.gateway.service.grpcPort | default 4317 }}
+            {{- if and .Values.gateway.auth.adminPort (gt (int .Values.gateway.auth.adminPort) 0) }}
+            - name: admin
+              containerPort: {{ .Values.gateway.auth.adminPort }}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz

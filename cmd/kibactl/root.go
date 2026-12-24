@@ -22,6 +22,7 @@ import (
 
 type cliOptions struct {
 	gateway    string
+	token      string
 	adminToken string
 	output     string
 	timeout    time.Duration
@@ -42,7 +43,7 @@ func (o *cliOptions) url(path string) string {
 	return strings.TrimRight(o.gateway, "/") + path
 }
 
-func (o *cliOptions) doJSON(method, path string, body []byte, contentType string, auth bool) ([]byte, int, error) {
+func (o *cliOptions) doJSON(method, path string, body []byte, contentType string, adminAuth bool) ([]byte, int, error) {
 	var r io.Reader
 	if body != nil {
 		r = bytes.NewReader(body)
@@ -54,8 +55,12 @@ func (o *cliOptions) doJSON(method, path string, body []byte, contentType string
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	if auth && o.adminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+o.adminToken)
+	if adminAuth {
+		if o.adminToken != "" {
+			req.Header.Set("Authorization", "Bearer "+o.adminToken)
+		}
+	} else if o.token != "" {
+		req.Header.Set("Authorization", "Bearer "+o.token)
 	}
 	resp, err := o.httpClient().Do(req)
 	if err != nil {
@@ -77,7 +82,9 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	defaultToken := envOr("KIBA_TOKEN", os.Getenv("KIBA_API_KEY"))
 	cmd.PersistentFlags().StringVar(&opts.gateway, "gateway", envOr("KIBA_GATEWAY", "http://127.0.0.1:8080"), "Kiba gateway base URL (env KIBA_GATEWAY)")
+	cmd.PersistentFlags().StringVar(&opts.token, "token", defaultToken, "Bearer/API key token for ingest, query, status, fields, and tail (env KIBA_TOKEN or KIBA_API_KEY)")
 	cmd.PersistentFlags().StringVar(&opts.adminToken, "admin-token", os.Getenv("KIBA_ADMIN_TOKEN"), "Bearer token for /v1/admin/* endpoints (env KIBA_ADMIN_TOKEN)")
 	cmd.PersistentFlags().StringVarP(&opts.output, "output", "o", "table", "Output format: table | json")
 	cmd.PersistentFlags().DurationVar(&opts.timeout, "timeout", 30*time.Second, "HTTP request timeout")
@@ -307,6 +314,9 @@ func newTailCmd(opts *cliOptions) *cobra.Command {
 				return err
 			}
 			req.Header.Set("Accept", "text/event-stream")
+			if opts.token != "" {
+				req.Header.Set("Authorization", "Bearer "+opts.token)
+			}
 			// Streaming SSE endpoints have no fixed wall-clock timeout.
 			client := &http.Client{}
 			resp, err := client.Do(req)

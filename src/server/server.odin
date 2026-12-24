@@ -22,6 +22,9 @@ MAX_CONNECTIONS :: 256
 RECV_CHUNK_BYTES :: 64 * 1024
 BUF_SHRINK_THRESHOLD :: 4 * 1024 * 1024
 CONN_IO_TIMEOUT :: 60 * time.Second
+TAIL_RING_CAP :: 4096
+MAX_TAIL_PAYLOAD_BYTES :: 16 * 1024
+MAX_TAIL_POLL_EVENTS :: 512
 
 Wire_Op :: enum u8 {
 	Ping                = 0x01,
@@ -36,6 +39,7 @@ Wire_Op :: enum u8 {
 	Vbucket_Digests     = 0x0A,
 	Tier_Cold           = 0x0B,
 	List_Fields         = 0x0C,
+	Tail_Poll           = 0x0D,
 
 	Pong                = 0x81,
 	Ingest_Ack          = 0x82,
@@ -48,6 +52,7 @@ Wire_Op :: enum u8 {
 	Vbucket_Digests_Ack = 0x89,
 	Tier_Cold_Ack       = 0x8A,
 	Fields_Ack          = 0x8B,
+	Tail_Poll_Ack       = 0x8C,
 	Error               = 0xFF,
 }
 
@@ -96,12 +101,22 @@ Conn_Entry :: struct {
 	finished: bool,
 }
 
+@(private)
+Tail_Entry :: struct {
+	seq:     u64,
+	header:  shard.Wal_Row_Header,
+	payload: [dynamic]u8,
+}
+
 // Server wraps one durable Kiba Shard behind an RW_Mutex-synchronized TCP listener with
 // concurrent queries, background flush/compaction/TTL maintenance, and graceful SIGINT/SIGTERM shutdown.
 Server :: struct {
 	cfg:           Server_Config,
 	sh:            ^shard.Shard,
 	rw:            sync.RW_Mutex,
+	tail_mu:       sync.Mutex,
+	tail_seq:      u64,
+	tail_ring:     []Tail_Entry,
 	conn_mu:       sync.Mutex,
 	conns:         [dynamic]^Conn_Entry,
 	listen_ep:     net.Endpoint,
@@ -262,11 +277,101 @@ handle_ingest_batch :: proc(srv: ^Server, body: []u8) -> (rows_written: u32, err
 	}
 
 	sync.rw_mutex_lock(&srv.rw)
-	defer sync.rw_mutex_unlock(&srv.rw)
-	if !shard.shard_append_batch(srv.sh, &b) {
+	appended := shard.shard_append_batch(srv.sh, &b)
+	sync.rw_mutex_unlock(&srv.rw)
+	if !appended {
 		return 0, "shard_append_batch failed", false
 	}
+
+	// Record ingested rows into the lock-isolated Live Tail ring buffer after releasing srv.rw.
+	if len(srv.tail_ring) > 0 {
+		tail_ring_push_batch(srv, body, row_count)
+	}
 	return row_count, "", true
+}
+
+@(private)
+tail_ring_push_batch :: proc(srv: ^Server, body: []u8, row_count: u32) {
+	cap_n := u64(len(srv.tail_ring))
+	if cap_n == 0 || row_count == 0 {
+		return
+	}
+	sync.mutex_lock(&srv.tail_mu)
+	defer sync.mutex_unlock(&srv.tail_mu)
+
+	pos := 4
+	base := raw_data(body)
+	for _ in 0 ..< row_count {
+		if pos + size_of(shard.Wal_Row_Header) > len(body) {
+			break
+		}
+		rh := intrinsics.unaligned_load((^shard.Wal_Row_Header)(mem.ptr_offset(base, pos)))
+		pos += size_of(shard.Wal_Row_Header)
+		plen := int(u32(rh.payload_len))
+		if pos + plen > len(body) {
+			break
+		}
+		payload := body[pos : pos+plen]
+		pos += plen
+
+		srv.tail_seq += 1
+		slot := int((srv.tail_seq - 1) % cap_n)
+		entry := &srv.tail_ring[slot]
+		entry.seq = srv.tail_seq
+		entry.header = rh
+		if plen > MAX_TAIL_PAYLOAD_BYTES {
+			// Truncate oversized payloads in the live tail stream without stalling ingest.
+			clear(&entry.payload)
+			entry.header.payload_len = 0
+		} else {
+			resize(&entry.payload, plen)
+			if plen > 0 {
+				copy(entry.payload[:], payload)
+			}
+		}
+	}
+}
+
+@(private)
+tail_ring_poll :: proc(srv: ^Server, since_seq: u64, max_events: u32, out_buf: ^[dynamic]u8) {
+	clear(out_buf)
+	hdr_zero: [12]u8
+	append(out_buf, ..hdr_zero[:])
+
+	sync.mutex_lock(&srv.tail_mu)
+	defer sync.mutex_unlock(&srv.tail_mu)
+
+	latest := srv.tail_seq
+	intrinsics.unaligned_store((^u64le)(&out_buf[0]), u64le(latest))
+	if max_events == 0 || latest <= since_seq || len(srv.tail_ring) == 0 {
+		return
+	}
+
+	cap_n := u64(len(srv.tail_ring))
+	start_seq := since_seq + 1
+	if latest >= cap_n && start_seq < latest - cap_n + 1 {
+		start_seq = latest - cap_n + 1
+	}
+
+	limit := min(max_events, MAX_TAIL_POLL_EVENTS)
+	count: u32 = 0
+	for seq := start_seq; seq <= latest && count < limit; seq += 1 {
+		slot := int((seq - 1) % cap_n)
+		entry := &srv.tail_ring[slot]
+		if entry.seq != seq {
+			continue
+		}
+		rh_bytes := mem.ptr_to_bytes(&entry.header)
+		if len(out_buf) + len(rh_bytes) + len(entry.payload) > MAX_FRAME_BYTES {
+			break
+		}
+		append(out_buf, ..rh_bytes)
+		if len(entry.payload) > 0 {
+			append(out_buf, ..entry.payload[:])
+		}
+		count += 1
+	}
+	intrinsics.unaligned_store((^u32le)(&out_buf[8]), u32le(count))
 }
 
 @(private)
@@ -574,7 +679,18 @@ handle_connection :: proc(t: ^thread.Thread) {
 				if !send_frame(client, .Fields_Ack, resp_buf[:]) { return }
 			}
 
-		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Vbucket_Digests_Ack, .Tier_Cold_Ack, .Fields_Ack, .Error:
+		case .Tail_Poll:
+			if body_len < 12 {
+				if !send_error(client, "truncated TAIL_POLL payload") { return }
+				shrink_buf_if_large(&req_buf)
+				continue
+			}
+			since_seq := u64(intrinsics.unaligned_load((^u64le)(raw_data(req_buf))))
+			max_events := u32(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(req_buf), 8))))
+			tail_ring_poll(srv, since_seq, max_events, &resp_buf)
+			if !send_frame(client, .Tail_Poll_Ack, resp_buf[:]) { return }
+
+		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Vbucket_Digests_Ack, .Tier_Cold_Ack, .Fields_Ack, .Tail_Poll_Ack, .Error:
 			if !send_error(client, "unexpected response opcode from client") { return }
 
 		case:
@@ -710,9 +826,18 @@ run_shard_server :: proc(cfg: Server_Config) -> bool {
 	_ = libc.signal(libc.SIGINT, handle_stop_signal)
 	_ = libc.signal(libc.SIGTERM, handle_stop_signal)
 
+	tail_ring := make([]Tail_Entry, TAIL_RING_CAP)
+	defer {
+		for &e in tail_ring {
+			delete(e.payload)
+		}
+		delete(tail_ring)
+	}
+
 	srv := Server {
 		cfg           = cfg,
 		sh            = &sh,
+		tail_ring     = tail_ring,
 		conns         = make([dynamic]^Conn_Entry, 0, 16),
 		listen_ep     = ep,
 		sock          = listen_sock,

@@ -2,7 +2,9 @@ package otlp
 
 import (
 	"context"
+	"crypto/subtle"
 	"net"
+	"strings"
 
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -12,6 +14,7 @@ import (
 	_ "google.golang.org/grpc/encoding/gzip" // Register gzip decompressor for OTLP/gRPC clients.
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/rvcas/kiba/internal/wire"
@@ -76,10 +79,58 @@ func (s *metricsService) Export(_ context.Context, req *colmetricspb.ExportMetri
 	return &colmetricspb.ExportMetricsServiceResponse{}, nil
 }
 
+func authUnaryInterceptor(tokens []string) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return handler(ctx, req)
+		}
+		md, _ := metadata.FromIncomingContext(ctx)
+		candidate := ""
+		if authVals := md.Get("authorization"); len(authVals) > 0 {
+			raw := strings.TrimSpace(authVals[0])
+			if len(raw) >= 7 && strings.EqualFold(raw[:7], "Bearer ") {
+				candidate = strings.TrimSpace(raw[7:])
+			}
+		}
+		if candidate == "" {
+			if keyVals := md.Get("x-api-key"); len(keyVals) > 0 {
+				candidate = strings.TrimSpace(keyVals[0])
+			}
+		}
+		if candidate == "" {
+			return nil, status.Error(codes.Unauthenticated, "missing bearer token or x-api-key metadata")
+		}
+		matched := false
+		for _, tok := range tokens {
+			if subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
+				matched = true
+			}
+		}
+		if !matched {
+			return nil, status.Error(codes.Unauthenticated, "invalid ingest token")
+		}
+		return handler(ctx, req)
+	}
+}
+
 // NewGRPCServer builds an OTLP/gRPC server ready to Serve on a net.Listener (default port :4317).
 func NewGRPCServer(ingest IngestFunc, extraOpts ...grpc.ServerOption) *GRPCServer {
-	opts := make([]grpc.ServerOption, 0, len(extraOpts)+1)
+	return NewGRPCServerWithAuth(ingest, nil, extraOpts...)
+}
+
+// NewGRPCServerWithAuth builds an OTLP/gRPC server enforcing bearer/API-key metadata when tokens is non-empty.
+func NewGRPCServerWithAuth(ingest IngestFunc, tokens []string, extraOpts ...grpc.ServerOption) *GRPCServer {
+	opts := make([]grpc.ServerOption, 0, len(extraOpts)+2)
 	opts = append(opts, grpc.MaxRecvMsgSize(MaxGRPCMessageBytes))
+	var clean []string
+	for _, t := range tokens {
+		if s := strings.TrimSpace(t); s != "" {
+			clean = append(clean, s)
+		}
+	}
+	if len(clean) > 0 {
+		opts = append(opts, grpc.UnaryInterceptor(authUnaryInterceptor(clean)))
+	}
 	opts = append(opts, extraOpts...)
 
 	srv := grpc.NewServer(opts...)
