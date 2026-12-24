@@ -297,7 +297,14 @@ export function App() {
                                 title="Send realistic multi-service OTLP traces, correlated logs, and metrics to this cluster"
                             >
                                 <Sparkles size={13} />
-                                <span>{seeding ? 'Seeding…' : 'Seed Demo'}</span>
+                                <span data-slot="swap-label">
+                                    <span data-hidden={seeding || undefined} aria-hidden={seeding || undefined}>
+                                        Seed Demo
+                                    </span>
+                                    <span data-hidden={!seeding || undefined} aria-hidden={!seeding || undefined}>
+                                        Seeding…
+                                    </span>
+                                </span>
                             </button>
                         )}
                         <button

@@ -261,6 +261,19 @@
             height: calc(var(--spacing) * 8);
             padding: 0;
         }
+
+        [data-slot='swap-label'] {
+            display: inline-grid;
+            place-items: center;
+
+            > * {
+                grid-area: 1 / 1;
+            }
+
+            > [data-hidden] {
+                visibility: hidden;
+            }
+        }
     }
 
     [data-component='badge'] {

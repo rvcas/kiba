@@ -15,6 +15,10 @@
 @source '../';
 
 @layer base {
+    html {
+        scrollbar-gutter: stable;
+    }
+
     body {
         background: var(--color-canvas);
         color: var(--color-ink);
