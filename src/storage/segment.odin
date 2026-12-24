@@ -4,6 +4,10 @@ package storage
 
 KSEG_MAGIC :: [4]u8{'K', 'S', 'E', 'G'}
 KSEG_FORMAT_VERSION :: u16(1)
+KSEG_FLAG_LZ4_SPARSE :: u16(1 << 0)
+KSEG_FLAG_LZ4_STR_DICT :: u16(1 << 1)
+KSEG_FLAG_LZ4_F64 :: u16(1 << 2)
+KSEG_KNOWN_FLAGS :: KSEG_FLAG_LZ4_SPARSE | KSEG_FLAG_LZ4_STR_DICT | KSEG_FLAG_LZ4_F64
 DEFAULT_GRANULE_ROWS :: u32(8192)
 MAX_PROMOTED_COLS :: 256
 DEFAULT_TRACE_BLOOM_BLOCKS :: u32(256)   // 256 * 32B = 8 KiB per 8,192-row granule (~8 bits/key)
@@ -144,6 +148,9 @@ segment_header_valid :: proc(h: Segment_Header) -> bool {
 		return false
 	}
 	if h.version != KSEG_FORMAT_VERSION {
+		return false
+	}
+	if (h.flags & ~KSEG_KNOWN_FLAGS) != 0 {
 		return false
 	}
 	if h.row_count > 0 && h.min_ts_ns > h.max_ts_ns {

@@ -21,18 +21,28 @@ Segment_Reader :: struct {
 
 	sparse_offsets: []u32,
 	sparse_data:    []u8,
+	sparse_blocks:  []Block_Ref,
 
 	col_descs:      []Promoted_Col_Desc,
 	key_names:      []u8,
+}
+
+// Sparse_Granule_View presents a granule's row-local sparse payload offsets and backing bytes.
+Sparse_Granule_View :: struct {
+	offsets: []u32,
+	data:    []u8,
 }
 
 // Scan_Scratch holds reusable per-granule decode buffers so scans execute with zero heap allocations.
 Scan_Scratch :: struct {
 	ts_buf:       []i64,
 	i64_buf:      []i64,
+	f64_buf:      []f64,
 	u64_tmp:      []u64,
 	dict_ids_buf: []u32,
 	sel_buf:      []u32,
+	tmp_bytes:    [dynamic]u8,
+	sparse_buf:   [dynamic]u8,
 }
 
 scan_scratch_init :: proc(max_granule_rows := int(DEFAULT_GRANULE_ROWS), allocator := context.allocator) -> Scan_Scratch {
@@ -40,18 +50,24 @@ scan_scratch_init :: proc(max_granule_rows := int(DEFAULT_GRANULE_ROWS), allocat
 	return Scan_Scratch {
 		ts_buf       = make([]i64, n, allocator),
 		i64_buf      = make([]i64, n, allocator),
+		f64_buf      = make([]f64, n, allocator),
 		u64_tmp      = make([]u64, n, allocator),
 		dict_ids_buf = make([]u32, n, allocator),
 		sel_buf      = make([]u32, n, allocator),
+		tmp_bytes    = make([dynamic]u8, 0, 0, allocator),
+		sparse_buf   = make([dynamic]u8, 0, 0, allocator),
 	}
 }
 
 scan_scratch_destroy :: proc(s: ^Scan_Scratch, allocator := context.allocator) {
 	delete(s.ts_buf, allocator)
 	delete(s.i64_buf, allocator)
+	delete(s.f64_buf, allocator)
 	delete(s.u64_tmp, allocator)
 	delete(s.dict_ids_buf, allocator)
 	delete(s.sel_buf, allocator)
+	delete(s.tmp_bytes)
+	delete(s.sparse_buf)
 	s^ = {}
 }
 
@@ -177,13 +193,25 @@ segment_open :: proc(raw: []u8, verify_checksum := true, validate_data_sections 
 		return {}, false
 	}
 
-	r.sparse_offsets, ok = slice_view(raw, dir.sparse_offsets_offset, n + 1, u32)
-	if !ok {
-		return {}, false
-	}
-	r.sparse_data, ok = slice_view(raw, dir.sparse_data_offset, int(dir.sparse_data_len), u8)
-	if !ok {
-		return {}, false
+	raw_len := u64(len(raw))
+	has_lz4_sparse := (hdr.flags & KSEG_FLAG_LZ4_SPARSE) != 0
+	has_lz4_str_dict := (hdr.flags & KSEG_FLAG_LZ4_STR_DICT) != 0
+	has_lz4_f64 := (hdr.flags & KSEG_FLAG_LZ4_F64) != 0
+
+	if has_lz4_sparse {
+		r.sparse_blocks, ok = slice_view(raw, dir.sparse_offsets_offset, gc, Block_Ref)
+		if !ok {
+			return {}, false
+		}
+	} else {
+		r.sparse_offsets, ok = slice_view(raw, dir.sparse_offsets_offset, n + 1, u32)
+		if !ok {
+			return {}, false
+		}
+		r.sparse_data, ok = slice_view(raw, dir.sparse_data_offset, int(dir.sparse_data_len), u8)
+		if !ok {
+			return {}, false
+		}
 	}
 
 	r.col_descs, ok = slice_view(raw, dir.col_descs_offset, pc, Promoted_Col_Desc)
@@ -196,7 +224,6 @@ segment_open :: proc(raw: []u8, verify_checksum := true, validate_data_sections 
 	}
 
 	// Validate granule metadata ranges and block references.
-	raw_len := u64(len(raw))
 	for gm in r.granules {
 		if u64(gm.row_offset) > u64(n) || u64(gm.row_count) > u64(n)-u64(gm.row_offset) {
 			return {}, false
@@ -209,8 +236,17 @@ segment_open :: proc(raw: []u8, verify_checksum := true, validate_data_sections 
 		}
 	}
 
-	// Validate sparse_offsets monotonicity and bounds.
-	if validate_data_sections {
+	// Validate sparse section metadata.
+	if has_lz4_sparse {
+		for b in r.sparse_blocks {
+			if b.offset > raw_len || u64(b.len) > raw_len-b.offset {
+				return {}, false
+			}
+			if b.len != 0 && b.len < FRAMED_BLOCK_HDR_SIZE {
+				return {}, false
+			}
+		}
+	} else if validate_data_sections {
 		sparse_len := u32(len(r.sparse_data))
 		prev_sp: u32 = 0
 		for i := 0; i <= n; i += 1 {
@@ -252,8 +288,20 @@ segment_open :: proc(raw: []u8, verify_checksum := true, validate_data_sections 
 			if _, zok := segment_col_f64_zones(&r, ci); !zok {
 				return {}, false
 			}
-			if _, vok := segment_col_f64_values(&r, ci); !vok {
-				return {}, false
+			if has_lz4_f64 {
+				blocks, bok := segment_col_f64_blocks(&r, ci)
+				if !bok {
+					return {}, false
+				}
+				for b in blocks {
+					if b.offset > raw_len || u64(b.len) > raw_len-b.offset || b.len < FRAMED_BLOCK_HDR_SIZE {
+						return {}, false
+					}
+				}
+			} else {
+				if _, vok := segment_col_f64_values(&r, ci); !vok {
+					return {}, false
+				}
 			}
 		case .Bool:
 			if _, bok := segment_col_bool_bits(&r, ci); !bok {
@@ -287,7 +335,16 @@ segment_open :: proc(raw: []u8, verify_checksum := true, validate_data_sections 
 			if !dok {
 				return {}, false
 			}
-			dlen := u32(len(dbytes))
+			dlen: u32
+			if has_lz4_str_dict {
+				raw_dict_len, _, hok := block_framed_raw_len(dbytes)
+				if !hok {
+					return {}, false
+				}
+				dlen = raw_dict_len
+			} else {
+				dlen = u32(len(dbytes))
+			}
 			prev_d: u32 = 0
 			for d := 0; d < len(offs); d += 1 {
 				if offs[d] < prev_d || offs[d] > dlen {
@@ -347,9 +404,96 @@ segment_col_f64_zones :: proc(r: ^Segment_Reader, col_idx: int) -> ([]F64_Zone_M
 	return slice_view(r.raw, desc.granule_index_offset, int(r.header.granule_count), F64_Zone_Map)
 }
 
+segment_has_lz4_sparse :: #force_inline proc(r: ^Segment_Reader) -> bool {
+	return (r.header.flags & KSEG_FLAG_LZ4_SPARSE) != 0
+}
+
+segment_has_lz4_str_dict :: #force_inline proc(r: ^Segment_Reader) -> bool {
+	return (r.header.flags & KSEG_FLAG_LZ4_STR_DICT) != 0
+}
+
+segment_has_lz4_f64 :: #force_inline proc(r: ^Segment_Reader) -> bool {
+	return (r.header.flags & KSEG_FLAG_LZ4_F64) != 0
+}
+
+segment_col_f64_blocks :: proc(r: ^Segment_Reader, col_idx: int) -> ([]Block_Ref, bool) {
+	desc := r.col_descs[col_idx]
+	if batch.Attr_Type(desc.attr_type) != .Float64 {
+		return nil, false
+	}
+	return slice_view(r.raw, desc.block_index_offset, int(r.header.granule_count), Block_Ref)
+}
+
+// segment_decode_f64_granule returns a granule's Float64 values.
+// Returns a zero-copy slice into r.raw for v1 segments, or decodes byte-shuffled LZ4 into scratch.f64_buf[:rc].
+segment_decode_f64_granule :: proc(
+	r: ^Segment_Reader,
+	col_idx: int,
+	gran_idx: int,
+	scratch: ^Scan_Scratch,
+) -> ([]f64, bool) {
+	gm := r.granules[gran_idx]
+	r0 := int(gm.row_offset)
+	rc := int(gm.row_count)
+	if !segment_has_lz4_f64(r) {
+		vals, ok := segment_col_f64_values(r, col_idx)
+		if !ok {
+			return nil, false
+		}
+		return vals[r0 : r0+rc], true
+	}
+	blocks, ok := segment_col_f64_blocks(r, col_idx)
+	if !ok {
+		return nil, false
+	}
+	bref := blocks[gran_idx]
+	blk := r.raw[bref.offset : bref.offset+u64(bref.len)]
+	shuffled, dok := block_decompress_framed(blk, &scratch.tmp_bytes, u32(rc * 8))
+	if !dok || len(shuffled) != rc * 8 {
+		return nil, false
+	}
+	f64_shuffle_decode(shuffled, scratch.f64_buf[:rc])
+	return scratch.f64_buf[:rc], true
+}
+
+// segment_decode_f64_granule_into decodes a Float64 granule directly into dst[:rc] (or returns zero-copy slice for v1).
+segment_decode_f64_granule_into :: proc(
+	r: ^Segment_Reader,
+	col_idx: int,
+	gran_idx: int,
+	dst: []f64,
+	tmp_bytes: ^[dynamic]u8,
+) -> ([]f64, bool) {
+	gm := r.granules[gran_idx]
+	r0 := int(gm.row_offset)
+	rc := int(gm.row_count)
+	if !segment_has_lz4_f64(r) {
+		vals, ok := segment_col_f64_values(r, col_idx)
+		if !ok {
+			return nil, false
+		}
+		return vals[r0 : r0+rc], true
+	}
+	blocks, ok := segment_col_f64_blocks(r, col_idx)
+	if !ok {
+		return nil, false
+	}
+	bref := blocks[gran_idx]
+	blk := r.raw[bref.offset : bref.offset+u64(bref.len)]
+	shuffled, dok := block_decompress_framed(blk, tmp_bytes, u32(rc * 8))
+	if !dok || len(shuffled) != rc * 8 {
+		return nil, false
+	}
+	f64_shuffle_decode(shuffled, dst[:rc])
+	return dst[:rc], true
+}
+
 segment_col_f64_values :: proc(r: ^Segment_Reader, col_idx: int) -> ([]f64, bool) {
 	desc := r.col_descs[col_idx]
 	if batch.Attr_Type(desc.attr_type) != .Float64 {
+		return nil, false
+	}
+	if segment_has_lz4_f64(r) {
 		return nil, false
 	}
 	return slice_view(r.raw, desc.data_offset, int(r.header.row_count), f64)
@@ -397,6 +541,31 @@ segment_col_str_dict :: proc(r: ^Segment_Reader, col_idx: int) -> (offsets: []u3
 	return offsets, bytes, ok
 }
 
+// segment_col_str_dict_decode returns decoded string dictionary offsets and bytes.
+// Zero-copy into r.raw when uncompressed (v1 or BLOCK_CODEC_RAW); decompresses into scratch_buf for LZ4.
+segment_col_str_dict_decode :: proc(
+	r: ^Segment_Reader,
+	col_idx: int,
+	scratch_buf: ^[dynamic]u8,
+) -> (
+	offsets: []u32,
+	bytes: []u8,
+	ok: bool,
+) {
+	offs, raw_aux, dok := segment_col_str_dict(r, col_idx)
+	if !dok {
+		return nil, nil, false
+	}
+	if !segment_has_lz4_str_dict(r) {
+		return offs, raw_aux, true
+	}
+	data, fok := block_decompress_framed(raw_aux, scratch_buf)
+	if !fok {
+		return nil, nil, false
+	}
+	return offs, data, true
+}
+
 segment_col_str_dict_value :: proc(offsets: []u32, bytes: []u8, dict_id: u32) -> string {
 	if int(dict_id) + 1 >= len(offsets) {
 		return ""
@@ -411,7 +580,9 @@ segment_col_str_dict_value :: proc(offsets: []u32, bytes: []u8, dict_id: u32) ->
 
 // segment_col_str_dict_lookup resolves a string literal to its dense u32 dictionary ID once per segment.
 segment_col_str_dict_lookup :: proc(r: ^Segment_Reader, col_idx: int, target: string) -> (dict_id: u32, ok: bool) {
-	offsets, bytes, dok := segment_col_str_dict(r, col_idx)
+	tmp: [dynamic]u8
+	defer delete(tmp)
+	offsets, bytes, dok := segment_col_str_dict_decode(r, col_idx, &tmp)
 	if !dok {
 		return 0, false
 	}
@@ -425,6 +596,64 @@ segment_col_str_dict_lookup :: proc(r: ^Segment_Reader, col_idx: int, target: st
 		}
 	}
 	return 0, false
+}
+
+// segment_decode_sparse_granule exposes a granule's sparse tail payloads with row-local indexing [0..rc).
+// Zero-copy for v1 segments and empty/RAW granules; decompresses into scratch_buf for LZ4 blocks.
+segment_decode_sparse_granule :: proc(
+	r: ^Segment_Reader,
+	gran_idx: int,
+	scratch_buf: ^[dynamic]u8,
+) -> (
+	view: Sparse_Granule_View,
+	ok: bool,
+) {
+	gm := r.granules[gran_idx]
+	r0 := int(gm.row_offset)
+	rc := int(gm.row_count)
+	if !segment_has_lz4_sparse(r) {
+		return Sparse_Granule_View {
+			offsets = r.sparse_offsets[r0 : r0+rc+1],
+			data    = r.sparse_data,
+		}, true
+	}
+	if gran_idx < 0 || gran_idx >= len(r.sparse_blocks) {
+		return {}, false
+	}
+	bref := r.sparse_blocks[gran_idx]
+	if bref.len == 0 {
+		return Sparse_Granule_View{}, true
+	}
+	blk := r.raw[bref.offset : bref.offset+u64(bref.len)]
+	raw_blk, fok := block_decompress_framed(blk, scratch_buf)
+	if !fok {
+		return {}, false
+	}
+	offs_bytes := (rc + 1) * 4
+	if len(raw_blk) < offs_bytes || (uintptr(raw_data(raw_blk)) % 4) != 0 {
+		return {}, false
+	}
+	offs := slice.reinterpret([]u32, raw_blk[:offs_bytes])
+	data := raw_blk[offs_bytes:]
+	data_len := u32(len(data))
+	prev: u32 = 0
+	for i := 0; i <= rc; i += 1 {
+		off := offs[i]
+		if off < prev || off > data_len {
+			return {}, false
+		}
+		prev = off
+	}
+	return Sparse_Granule_View{offsets = offs, data = data}, true
+}
+
+sparse_granule_row :: #force_inline proc(v: Sparse_Granule_View, local_idx: int) -> []u8 {
+	if len(v.offsets) == 0 {
+		return nil
+	}
+	s0 := int(v.offsets[local_idx])
+	s1 := int(v.offsets[local_idx+1])
+	return v.data[s0:s1]
 }
 
 segment_row_sparse_payload :: #force_inline proc(r: ^Segment_Reader, row_idx: u32) -> []u8 {
@@ -523,9 +752,12 @@ segment_reconstruct_into_batch :: proc(
 		attr_type:    batch.Attr_Type,
 		presence:     []u64,
 		f64_vals:     []f64,
+		f64_gran:     []f64,
+		f64_slice:    []f64,
 		bool_bits:    []u64,
 		dict_offsets: []u32,
 		dict_bytes:   []u8,
+		dict_buf:     [dynamic]u8,
 		i64_gran:     []i64,
 		str_gran:     []u32,
 	}
@@ -534,11 +766,14 @@ segment_reconstruct_into_batch :: proc(
 	defer {
 		for &c in caches {
 			delete(c.i64_gran, allocator)
+			delete(c.f64_gran, allocator)
 			delete(c.str_gran, allocator)
+			delete(c.dict_buf)
 		}
 		delete(caches, allocator)
 	}
 
+	has_lz4_f64 := segment_has_lz4_f64(r)
 	for ci := 0; ci < pc; ci += 1 {
 		desc := r.col_descs[ci]
 		c := &caches[ci]
@@ -554,11 +789,15 @@ segment_reconstruct_into_batch :: proc(
 		case .Int64:
 			c.i64_gran = make([]i64, gran_rows, allocator)
 		case .Float64:
-			vals, ok := segment_col_f64_values(r, ci)
-			if !ok {
-				return false
+			if has_lz4_f64 {
+				c.f64_gran = make([]f64, gran_rows, allocator)
+			} else {
+				vals, ok := segment_col_f64_values(r, ci)
+				if !ok {
+					return false
+				}
+				c.f64_vals = vals
 			}
-			c.f64_vals = vals
 		case .Bool:
 			bits, ok := segment_col_bool_bits(r, ci)
 			if !ok {
@@ -566,7 +805,8 @@ segment_reconstruct_into_batch :: proc(
 			}
 			c.bool_bits = bits
 		case .String:
-			offs, bytes, ok := segment_col_str_dict(r, ci)
+			c.dict_buf = make([dynamic]u8, 0, 0, allocator)
+			offs, bytes, ok := segment_col_str_dict_decode(r, ci, &c.dict_buf)
 			if !ok {
 				return false
 			}
@@ -604,6 +844,11 @@ segment_reconstruct_into_batch :: proc(
 			return false
 		}
 
+		sp_view, sp_ok := segment_decode_sparse_granule(r, g, &scratch.sparse_buf)
+		if !sp_ok {
+			return false
+		}
+
 		// Decode all compressed promoted columns for this granule once.
 		for ci := 0; ci < pc; ci += 1 {
 			c := &caches[ci]
@@ -617,6 +862,16 @@ segment_reconstruct_into_batch :: proc(
 				blk := r.raw[bref.offset : bref.offset+u64(bref.len)]
 				if !for_i64_granule_decode(blk, c.i64_gran[:rc], scratch.u64_tmp[:rc]) {
 					return false
+				}
+			case .Float64:
+				if has_lz4_f64 {
+					vals, ok := segment_decode_f64_granule_into(r, ci, g, c.f64_gran, &scratch.tmp_bytes)
+					if !ok {
+						return false
+					}
+					c.f64_slice = vals
+				} else {
+					c.f64_slice = c.f64_vals[r0 : r0+rc]
 				}
 			case .String:
 				blocks, ok := segment_col_str_blocks(r, ci)
@@ -647,7 +902,7 @@ segment_reconstruct_into_batch :: proc(
 				case .Int64:
 					batch.payload_put_i64(&pb, c.name, c.i64_gran[li])
 				case .Float64:
-					batch.payload_put_f64(&pb, c.name, c.f64_vals[abs_row])
+					batch.payload_put_f64(&pb, c.name, c.f64_slice[li])
 				case .Bool:
 					batch.payload_put_bool(&pb, c.name, bitset_get(c.bool_bits, abs_row))
 				case .String:
@@ -659,7 +914,7 @@ segment_reconstruct_into_batch :: proc(
 			}
 
 			// Re-emit lossless sparse tail attributes.
-			sp := segment_row_sparse_payload(r, u32(abs_row))
+			sp := sparse_granule_row(sp_view, li)
 			if len(sp) > 0 {
 				it := batch.payload_iter_init(sp)
 				for f in batch.payload_iter_next(&it) {

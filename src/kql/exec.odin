@@ -322,17 +322,27 @@ bound_exprs_destroy :: proc(bound: []Bound_Expr, allocator: mem.Allocator) {
 
 @(private)
 Granule_Cache :: struct {
-	gran_idx:    int,
-	r0:          int,
-	rc:          int,
-	words:       int,
-	ts_decoded:  bool,
-	ts_buf:      []i64,
-	col_decoded: []bool,
-	col_i64:     [][]i64,
-	col_str:     [][]u32,
-	u64_tmp:     []u64,
-	eval_masks:  []u64, // fixed depth-indexed scratch masks (no reallocation during recursion)
+	gran_idx:       int,
+	r0:             int,
+	rc:             int,
+	words:          int,
+	ts_decoded:     bool,
+	ts_buf:         []i64,
+	col_decoded:    []bool,
+	col_i64:        [][]i64,
+	col_f64:        [][]f64,
+	col_f64_owned:  []bool,
+	col_str:        [][]u32,
+	dict_loaded:    []bool,
+	dict_offsets:   [][]u32,
+	dict_bytes:     [][]u8,
+	dict_bufs:      [][dynamic]u8,
+	sparse_decoded: bool,
+	sparse_view:    storage.Sparse_Granule_View,
+	sparse_buf:     [dynamic]u8,
+	tmp_bytes:      [dynamic]u8,
+	u64_tmp:        []u64,
+	eval_masks:     []u64, // fixed depth-indexed scratch masks (no reallocation during recursion)
 }
 
 @(private)
@@ -340,11 +350,19 @@ granule_cache_init :: proc(r: ^storage.Segment_Reader, max_depth: int, allocator
 	gr := int(r.header.granule_rows)
 	pc := len(r.col_descs)
 	gc := Granule_Cache {
-		ts_buf      = make([]i64, gr, allocator),
-		col_decoded = make([]bool, pc, allocator),
-		col_i64     = make([][]i64, pc, allocator),
-		col_str     = make([][]u32, pc, allocator),
-		u64_tmp     = make([]u64, gr, allocator),
+		ts_buf        = make([]i64, gr, allocator),
+		col_decoded   = make([]bool, pc, allocator),
+		col_i64       = make([][]i64, pc, allocator),
+		col_f64       = make([][]f64, pc, allocator),
+		col_f64_owned = make([]bool, pc, allocator),
+		col_str       = make([][]u32, pc, allocator),
+		dict_loaded   = make([]bool, pc, allocator),
+		dict_offsets  = make([][]u32, pc, allocator),
+		dict_bytes    = make([][]u8, pc, allocator),
+		dict_bufs     = make([][dynamic]u8, pc, allocator),
+		sparse_buf    = make([dynamic]u8, 0, 0, allocator),
+		tmp_bytes     = make([dynamic]u8, 0, 0, allocator),
+		u64_tmp       = make([]u64, gr, allocator),
 	}
 	if max_depth > 0 {
 		gc.eval_masks = make([]u64, max_depth*MAX_GRANULE_WORDS, allocator)
@@ -358,8 +376,20 @@ granule_cache_destroy :: proc(gc: ^Granule_Cache, allocator: mem.Allocator) {
 	delete(gc.col_decoded, allocator)
 	for s in gc.col_i64 { delete(s, allocator) }
 	delete(gc.col_i64, allocator)
+	for s, i in gc.col_f64 {
+		if gc.col_f64_owned[i] { delete(s, allocator) }
+	}
+	delete(gc.col_f64, allocator)
+	delete(gc.col_f64_owned, allocator)
 	for s in gc.col_str { delete(s, allocator) }
 	delete(gc.col_str, allocator)
+	delete(gc.dict_loaded, allocator)
+	delete(gc.dict_offsets, allocator)
+	delete(gc.dict_bytes, allocator)
+	for &b in gc.dict_bufs { delete(b) }
+	delete(gc.dict_bufs, allocator)
+	delete(gc.sparse_buf)
+	delete(gc.tmp_bytes)
 	delete(gc.u64_tmp, allocator)
 	delete(gc.eval_masks, allocator)
 }
@@ -377,6 +407,7 @@ granule_cache_reset :: proc(gc: ^Granule_Cache, gran_idx, r0, rc: int) {
 	gc.rc = rc
 	gc.words = storage.bitset_words(rc)
 	gc.ts_decoded = false
+	gc.sparse_decoded = false
 	for i := 0; i < len(gc.col_decoded); i += 1 {
 		gc.col_decoded[i] = false
 	}
@@ -409,6 +440,25 @@ gc_ensure_i64 :: proc(gc: ^Granule_Cache, r: ^storage.Segment_Reader, col_idx: i
 }
 
 @(private)
+gc_ensure_f64 :: proc(gc: ^Granule_Cache, r: ^storage.Segment_Reader, col_idx: int, allocator: mem.Allocator) -> []f64 {
+	if !gc.col_decoded[col_idx] {
+		if !storage.segment_has_lz4_f64(r) {
+			vals, _ := storage.segment_col_f64_values(r, col_idx)
+			gc.col_f64[col_idx] = vals[gc.r0 : gc.r0+gc.rc]
+			gc.col_f64_owned[col_idx] = false
+		} else {
+			if !gc.col_f64_owned[col_idx] {
+				gc.col_f64[col_idx] = make([]f64, int(r.header.granule_rows), allocator)
+				gc.col_f64_owned[col_idx] = true
+			}
+			_, _ = storage.segment_decode_f64_granule_into(r, col_idx, gc.gran_idx, gc.col_f64[col_idx], &gc.tmp_bytes)
+		}
+		gc.col_decoded[col_idx] = true
+	}
+	return gc.col_f64[col_idx][:gc.rc]
+}
+
+@(private)
 gc_ensure_str :: proc(gc: ^Granule_Cache, r: ^storage.Segment_Reader, col_idx: int, allocator: mem.Allocator) -> []u32 {
 	if !gc.col_decoded[col_idx] {
 		if len(gc.col_str[col_idx]) == 0 {
@@ -421,6 +471,34 @@ gc_ensure_str :: proc(gc: ^Granule_Cache, r: ^storage.Segment_Reader, col_idx: i
 		gc.col_decoded[col_idx] = true
 	}
 	return gc.col_str[col_idx][:gc.rc]
+}
+
+@(private)
+gc_ensure_str_dict :: proc(gc: ^Granule_Cache, r: ^storage.Segment_Reader, col_idx: int, allocator: mem.Allocator) -> (offsets: []u32, bytes: []u8) {
+	if !gc.dict_loaded[col_idx] {
+		gc.dict_bufs[col_idx] = make([dynamic]u8, 0, 0, allocator)
+		offs, dbytes, ok := storage.segment_col_str_dict_decode(r, col_idx, &gc.dict_bufs[col_idx])
+		if ok {
+			gc.dict_offsets[col_idx] = offs
+			gc.dict_bytes[col_idx] = dbytes
+		}
+		gc.dict_loaded[col_idx] = true
+	}
+	return gc.dict_offsets[col_idx], gc.dict_bytes[col_idx]
+}
+
+@(private)
+gc_ensure_sparse :: proc(gc: ^Granule_Cache, r: ^storage.Segment_Reader) -> storage.Sparse_Granule_View {
+	if !gc.sparse_decoded {
+		v, ok := storage.segment_decode_sparse_granule(r, gc.gran_idx, &gc.sparse_buf)
+		if ok {
+			gc.sparse_view = v
+		} else {
+			gc.sparse_view = {}
+		}
+		gc.sparse_decoded = true
+	}
+	return gc.sparse_view
 }
 
 @(private)
@@ -446,46 +524,50 @@ bind_exprs_for_segment :: proc(p: ^Plan_View, r: ^storage.Segment_Reader, bound:
 							} else {
 								be.str_dict_missing = true
 							}
-						} else if offsets, dbytes, dok := storage.segment_col_str_dict(r, ci); dok {
-							dcount := len(offsets) - 1
-							if dcount > 0 {
-								dm := make([]bool, dcount, allocator)
-								any_match := false
-								if op == .In {
-									for di := 0; di < dcount; di += 1 {
-										m := match_in_list_str(p, u32(e.c), string(dbytes[offsets[di]:offsets[di+1]]))
-										dm[di] = m
-										if m { any_match = true }
-									}
-								} else if Plan_Val_Type(e.val_type) == .String {
-									target := plan_lit_str(p, u32(e.c))
-									if op == .Regex || op == .Not_Regex {
-										rx, rerr := regex.create(target, {}, allocator)
-										if rerr == nil {
-											cap := regex.preallocate_capture(allocator)
-											for di := 0; di < dcount; di += 1 {
-												_, matched := regex.match(rx, string(dbytes[offsets[di]:offsets[di+1]]), &cap)
-												m := matched if op == .Regex else !matched
-												dm[di] = m
-												if m { any_match = true }
-											}
-											regex.destroy_capture(cap)
-											regex.destroy(rx, allocator)
-										}
-									} else {
+						} else {
+							dict_buf := make([dynamic]u8, 0, 0, allocator)
+							defer delete(dict_buf)
+							if offsets, dbytes, dok := storage.segment_col_str_dict_decode(r, ci, &dict_buf); dok {
+								dcount := len(offsets) - 1
+								if dcount > 0 {
+									dm := make([]bool, dcount, allocator)
+									any_match := false
+									if op == .In {
 										for di := 0; di < dcount; di += 1 {
-											m := cmp_str(op, string(dbytes[offsets[di]:offsets[di+1]]), target)
+											m := match_in_list_str(p, u32(e.c), string(dbytes[offsets[di]:offsets[di+1]]))
 											dm[di] = m
 											if m { any_match = true }
 										}
+									} else if Plan_Val_Type(e.val_type) == .String {
+										target := plan_lit_str(p, u32(e.c))
+										if op == .Regex || op == .Not_Regex {
+											rx, rerr := regex.create(target, {}, allocator)
+											if rerr == nil {
+												cap := regex.preallocate_capture(allocator)
+												for di := 0; di < dcount; di += 1 {
+													_, matched := regex.match(rx, string(dbytes[offsets[di]:offsets[di+1]]), &cap)
+													m := matched if op == .Regex else !matched
+													dm[di] = m
+													if m { any_match = true }
+												}
+												regex.destroy_capture(cap)
+												regex.destroy(rx, allocator)
+											}
+										} else {
+											for di := 0; di < dcount; di += 1 {
+												m := cmp_str(op, string(dbytes[offsets[di]:offsets[di+1]]), target)
+												dm[di] = m
+												if m { any_match = true }
+											}
+										}
 									}
-								}
-								be.dict_match = dm
-								if !any_match && (op == .Contains || op == .Regex || op == .Starts_With || op == .Ends_With) {
+									be.dict_match = dm
+									if !any_match && (op == .Contains || op == .Regex || op == .Starts_With || op == .Ends_With) {
+										be.str_dict_missing = true
+									}
+								} else if op == .Contains || op == .Regex || op == .Starts_With || op == .Ends_With {
 									be.str_dict_missing = true
 								}
-							} else if op == .Contains || op == .Regex || op == .Starts_With || op == .Ends_With {
-								be.str_dict_missing = true
 							}
 						}
 					}
@@ -926,7 +1008,6 @@ eval_expr_mask :: proc(
 		return
 
 	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains, .Exists, .In, .Regex, .Not_Regex, .Starts_With, .Ends_With:
-		mask_clear(out_mask)
 		fk := Field_Kind(e.field_kind)
 		be := bound[expr_idx]
 
@@ -935,45 +1016,46 @@ eval_expr_mask :: proc(
 			if op == .Exists { mask_set_all(out_mask, rc); return }
 			ts := gc_ensure_ts(gc, r)
 			if op == .In {
+				mask_clear(out_mask)
 				for i := 0; i < rc; i += 1 {
 					if match_in_list_i64(p, u32(e.c), ts[i]) { storage.bitset_set(out_mask, i) }
 				}
 			} else if Plan_Val_Type(e.val_type) == .Int64 {
-				v := plan_lit_i64(p, u32(e.c))
-				for i := 0; i < rc; i += 1 {
-					if cmp_i64(op, ts[i], v) { storage.bitset_set(out_mask, i) }
-				}
+				simd_mask_i64(ts, op, plan_lit_i64(p, u32(e.c)), out_mask)
+			} else {
+				mask_clear(out_mask)
 			}
 
 		case .Env_Kind:
 			if op == .Exists { mask_set_all(out_mask, rc); return }
 			kinds := r.kinds[r0 : r0+rc]
 			if op == .In {
+				mask_clear(out_mask)
 				for i := 0; i < rc; i += 1 {
 					if match_in_list_i64(p, u32(e.c), i64(kinds[i])) { storage.bitset_set(out_mask, i) }
 				}
 			} else if Plan_Val_Type(e.val_type) == .Int64 {
-				v := plan_lit_i64(p, u32(e.c))
-				for i := 0; i < rc; i += 1 {
-					if cmp_i64(op, i64(kinds[i]), v) { storage.bitset_set(out_mask, i) }
-				}
+				simd_mask_u8(kinds, op, plan_lit_i64(p, u32(e.c)), out_mask)
+			} else {
+				mask_clear(out_mask)
 			}
 
 		case .Env_Sev:
 			if op == .Exists { mask_set_all(out_mask, rc); return }
 			sevs := r.severities[r0 : r0+rc]
 			if op == .In {
+				mask_clear(out_mask)
 				for i := 0; i < rc; i += 1 {
 					if match_in_list_i64(p, u32(e.c), i64(sevs[i])) { storage.bitset_set(out_mask, i) }
 				}
 			} else if Plan_Val_Type(e.val_type) == .Int64 {
-				v := plan_lit_i64(p, u32(e.c))
-				for i := 0; i < rc; i += 1 {
-					if cmp_i64(op, i64(sevs[i]), v) { storage.bitset_set(out_mask, i) }
-				}
+				simd_mask_u8(sevs, op, plan_lit_i64(p, u32(e.c)), out_mask)
+			} else {
+				mask_clear(out_mask)
 			}
 
 		case .Env_Trace:
+			mask_clear(out_mask)
 			traces := r.trace_ids[r0 : r0+rc]
 			if op == .Exists {
 				for i := 0; i < rc; i += 1 {
@@ -994,6 +1076,7 @@ eval_expr_mask :: proc(
 			}
 
 		case .Env_Span:
+			mask_clear(out_mask)
 			spans := r.span_ids[r0 : r0+rc]
 			if op == .Exists {
 				for i := 0; i < rc; i += 1 {
@@ -1016,14 +1099,14 @@ eval_expr_mask :: proc(
 			if op == .Exists { mask_set_all(out_mask, rc); return }
 			shards := r.shard_keys[r0 : r0+rc]
 			if op == .In {
+				mask_clear(out_mask)
 				for i := 0; i < rc; i += 1 {
 					if match_in_list_i64(p, u32(e.c), i64(shards[i])) { storage.bitset_set(out_mask, i) }
 				}
 			} else if Plan_Val_Type(e.val_type) == .Int64 {
-				v := plan_lit_i64(p, u32(e.c))
-				for i := 0; i < rc; i += 1 {
-					if cmp_i64(op, i64(shards[i]), v) { storage.bitset_set(out_mask, i) }
-				}
+				simd_mask_i64(slice.reinterpret([]i64, shards), op, plan_lit_i64(p, u32(e.c)), out_mask)
+			} else {
+				mask_clear(out_mask)
 			}
 
 		case .Attr:
@@ -1036,6 +1119,7 @@ eval_expr_mask :: proc(
 						rem := rc & 63
 						if rem > 0 { out_mask[w_n-1] &= (u64(1) << uint(rem)) - 1 }
 					} else {
+						mask_clear(out_mask)
 						for i := 0; i < rc; i += 1 {
 							if storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
 						}
@@ -1046,9 +1130,14 @@ eval_expr_mask :: proc(
 				all_pres := storage.bitset_all_set(pres, r0, rc)
 				if Plan_Val_Type(e.val_type) == .Null && (op == .Eq || op == .Neq) {
 					if op == .Neq {
-						for i := 0; i < rc; i += 1 {
-							if all_pres || storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
+						if all_pres {
+							mask_set_all(out_mask, rc)
+						} else {
+							mask_set_all(out_mask, rc)
+							mask_apply_presence(out_mask, pres, r0, rc)
 						}
+					} else {
+						mask_clear(out_mask)
 					}
 					return
 				}
@@ -1057,68 +1146,56 @@ eval_expr_mask :: proc(
 				case .String:
 					dict_ids := gc_ensure_str(gc, r, be.col_idx, allocator)
 					if op == .Eq && Plan_Val_Type(e.val_type) == .String {
-						if be.str_dict_missing { return }
-						tid := be.str_dict_id
-						if all_pres {
-							for i := 0; i < rc; i += 1 {
-								if dict_ids[i] == tid { storage.bitset_set(out_mask, i) }
-							}
-						} else {
-							for i := 0; i < rc; i += 1 {
-								if dict_ids[i] == tid && storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
-							}
+						if be.str_dict_missing { mask_clear(out_mask); return }
+						simd_mask_u32_eq(dict_ids, be.str_dict_id, out_mask)
+						if !all_pres {
+							mask_apply_presence(out_mask, pres, r0, rc)
 						}
 					} else if len(be.dict_match) > 0 {
-						dm := be.dict_match
-						if all_pres {
-							for i := 0; i < rc; i += 1 {
-								if dm[dict_ids[i]] { storage.bitset_set(out_mask, i) }
-							}
-						} else {
-							for i := 0; i < rc; i += 1 {
-								if dm[dict_ids[i]] && storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
-							}
+						word_mask_dict_match(dict_ids, be.dict_match, out_mask)
+						if !all_pres {
+							mask_apply_presence(out_mask, pres, r0, rc)
 						}
+					} else {
+						mask_clear(out_mask)
 					}
 
 				case .Int64:
 					vals := gc_ensure_i64(gc, r, be.col_idx, allocator)
 					if op == .In {
+						mask_clear(out_mask)
 						for i := 0; i < rc; i += 1 {
 							if (all_pres || storage.bitset_get(pres, r0+i)) && match_in_list_i64(p, u32(e.c), vals[i]) {
 								storage.bitset_set(out_mask, i)
 							}
 						}
 					} else if Plan_Val_Type(e.val_type) == .Int64 {
-						v := plan_lit_i64(p, u32(e.c))
-						if all_pres {
-							for i := 0; i < rc; i += 1 {
-								if cmp_i64(op, vals[i], v) { storage.bitset_set(out_mask, i) }
-							}
-						} else {
-							for i := 0; i < rc; i += 1 {
-								if cmp_i64(op, vals[i], v) && storage.bitset_get(pres, r0+i) { storage.bitset_set(out_mask, i) }
-							}
+						simd_mask_i64(vals, op, plan_lit_i64(p, u32(e.c)), out_mask)
+						if !all_pres {
+							mask_apply_presence(out_mask, pres, r0, rc)
 						}
 					} else if Plan_Val_Type(e.val_type) == .Float64 {
+						mask_clear(out_mask)
 						v := plan_lit_f64(p, u32(e.c))
 						for i := 0; i < rc; i += 1 {
 							if (all_pres || storage.bitset_get(pres, r0+i)) && cmp_f64(op, f64(vals[i]), v) {
 								storage.bitset_set(out_mask, i)
 							}
 						}
+					} else {
+						mask_clear(out_mask)
 					}
 
 				case .Float64:
-					vals, _ := storage.segment_col_f64_values(r, be.col_idx)
-					gvals := vals[r0 : r0+rc]
+					gvals := gc_ensure_f64(gc, r, be.col_idx, allocator)
 					if Plan_Val_Type(e.val_type) == .Float64 || Plan_Val_Type(e.val_type) == .Int64 {
 						v := plan_lit_f64(p, u32(e.c)) if Plan_Val_Type(e.val_type) == .Float64 else f64(plan_lit_i64(p, u32(e.c)))
-						for i := 0; i < rc; i += 1 {
-							if (all_pres || storage.bitset_get(pres, r0+i)) && cmp_f64(op, gvals[i], v) {
-								storage.bitset_set(out_mask, i)
-							}
+						simd_mask_f64(gvals, op, v, out_mask)
+						if !all_pres {
+							mask_apply_presence(out_mask, pres, r0, rc)
 						}
+					} else {
+						mask_clear(out_mask)
 					}
 
 				case .Bool:
@@ -1126,19 +1203,20 @@ eval_expr_mask :: proc(
 					if Plan_Val_Type(e.val_type) == .Bool && (op == .Eq || op == .Neq) {
 						want := plan_lit_bool(p, u32(e.c))
 						want_eq := want if op == .Eq else !want
-						for i := 0; i < rc; i += 1 {
-							if (all_pres || storage.bitset_get(pres, r0+i)) && storage.bitset_get(bbits, r0+i) == want_eq {
-								storage.bitset_set(out_mask, i)
-							}
-						}
+						word_mask_bool(bbits, pres, r0, rc, all_pres, want_eq, out_mask)
+					} else {
+						mask_clear(out_mask)
 					}
 
 				case .Null:
+					mask_clear(out_mask)
 				}
 			} else {
 				// Sparse-tail fallback for unpromoted schema-less attributes.
+				mask_clear(out_mask)
+				sp_view := gc_ensure_sparse(gc, r)
 				for i := 0; i < rc; i += 1 {
-					sp := storage.segment_row_sparse_payload(r, u32(r0+i))
+					sp := storage.sparse_granule_row(sp_view, i)
 					if eval_kv_expr_on_row(p, e, sp) {
 						storage.bitset_set(out_mask, i)
 					}
@@ -1564,14 +1642,14 @@ extract_segment_num :: proc(
 		case .Int64:
 			return f64(gc.col_i64[col_idx][li]), true
 		case .Float64:
-			vals, _ := storage.segment_col_f64_values(r, col_idx)
-			return vals[abs_row], true
+			return gc.col_f64[col_idx][li], true
 		}
 		return 0, false
 	}
 
 	cname := plan_pool_str(p, u32(ag.col_off), u32(ag.col_len))
-	sp := storage.segment_row_sparse_payload(r, u32(abs_row))
+	sp_view := gc_ensure_sparse(gc, r)
+	sp := storage.sparse_granule_row(sp_view, li)
 	it := batch.payload_iter_init(sp)
 	for f in batch.payload_iter_next(&it) {
 		if f.key == cname {
@@ -1627,13 +1705,12 @@ format_segment_row_attrs :: proc(
 		case .Int64:
 			fmt.sbprintf(&b, "%s=%d", name, gc.col_i64[ci][li])
 		case .Float64:
-			vals, _ := storage.segment_col_f64_values(r, ci)
-			fmt.sbprintf(&b, "%s=%g", name, vals[abs_row])
+			fmt.sbprintf(&b, "%s=%g", name, gc.col_f64[ci][li])
 		case .Bool:
 			bbits, _ := storage.segment_col_bool_bits(r, ci)
 			fmt.sbprintf(&b, "%s=%v", name, storage.bitset_get(bbits, abs_row))
 		case .String:
-			offs, bytes, _ := storage.segment_col_str_dict(r, ci)
+			offs, bytes := gc_ensure_str_dict(gc, r, ci, allocator)
 			val := storage.segment_col_str_dict_value(offs, bytes, gc.col_str[ci][li])
 			strings.write_string(&b, name)
 			strings.write_byte(&b, '=')
@@ -1642,7 +1719,8 @@ format_segment_row_attrs :: proc(
 		}
 	}
 
-	sp := storage.segment_row_sparse_payload(r, u32(abs_row))
+	sp_view := gc_ensure_sparse(gc, r)
+	sp := storage.sparse_granule_row(sp_view, li)
 	if len(sp) > 0 {
 		it := batch.payload_iter_init(sp)
 		for f in batch.payload_iter_next(&it) {

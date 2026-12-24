@@ -134,7 +134,9 @@ collect_fields_from_reader :: proc(
 		}
 
 		if at == .String && len(fa.samples) < MAX_FIELD_SAMPLES {
-			if offsets, dbytes, dok := storage.segment_col_str_dict(r, ci); dok {
+			dict_buf: [dynamic]u8
+			defer delete(dict_buf)
+			if offsets, dbytes, dok := storage.segment_col_str_dict_decode(r, ci, &dict_buf); dok {
 				dcount := len(offsets) - 1
 				limit := min(dcount, MAX_FIELD_SAMPLES * 2)
 				for di := 0; di < limit && len(fa.samples) < MAX_FIELD_SAMPLES; di += 1 {

@@ -82,6 +82,9 @@ segment_extract_cold_meta :: proc(raw: []u8, allocator := context.allocator) -> 
 		}
 		append_meta_chunk(&meta, raw, dir.col_descs_offset, u64(pc)*u64(size_of(Promoted_Col_Desc)), &count)
 		append_meta_chunk(&meta, raw, dir.key_names_offset, dir.key_names_len, &count)
+		if segment_has_lz4_sparse(&r) {
+			append_meta_chunk(&meta, raw, dir.sparse_offsets_offset, u64(gc)*u64(size_of(Block_Ref)), &count)
+		}
 
 		// 2. Per-promoted-column skip indexes, block ref arrays, and string dictionaries.
 		for ci := 0; ci < pc; ci += 1 {
@@ -92,6 +95,9 @@ segment_extract_cold_meta :: proc(raw: []u8, allocator := context.allocator) -> 
 				append_meta_chunk(&meta, raw, desc.block_index_offset, u64(gc)*u64(size_of(Block_Ref)), &count)
 			case .Float64:
 				append_meta_chunk(&meta, raw, desc.granule_index_offset, u64(gc)*u64(size_of(F64_Zone_Map)), &count)
+				if segment_has_lz4_f64(&r) {
+					append_meta_chunk(&meta, raw, desc.block_index_offset, u64(gc)*u64(size_of(Block_Ref)), &count)
+				}
 			case .Bool:
 			case .String:
 				if desc.bloom_blocks_per_gran > 0 {
@@ -273,7 +279,14 @@ segment_needed_ranges :: proc(
 					add_range(&ranges, file_size, b.offset, u64(b.len))
 				}
 			case .Float64:
-				add_range(&ranges, file_size, desc.data_offset + r0*8, rc*8)
+				if segment_has_lz4_f64(r) {
+					if blocks, bok := segment_col_f64_blocks(r, int(ci)); bok {
+						b := blocks[g]
+						add_range(&ranges, file_size, b.offset, u64(b.len))
+					}
+				} else {
+					add_range(&ranges, file_size, desc.data_offset + r0*8, rc*8)
+				}
 			case .Bool:
 				add_range(&ranges, file_size, desc.data_offset + w0*8, w_bytes)
 			case .String:
@@ -286,7 +299,14 @@ segment_needed_ranges :: proc(
 		}
 
 		if need_sparse_offsets {
-			add_range(&ranges, file_size, dir.sparse_offsets_offset + r0*4, (rc+1)*4)
+			if segment_has_lz4_sparse(r) {
+				b := r.sparse_blocks[g]
+				if b.len > 0 {
+					add_range(&ranges, file_size, b.offset, u64(b.len))
+				}
+			} else {
+				add_range(&ranges, file_size, dir.sparse_offsets_offset + r0*4, (rc+1)*4)
+			}
 		}
 	}
 
@@ -296,6 +316,7 @@ segment_needed_ranges :: proc(
 
 // segment_sparse_data_ranges returns byte ranges inside sparse_data for surviving granules
 // after their sparse_offsets slices have already been hydrated.
+// Returns empty for KSEG_FLAG_LZ4_SPARSE segments because sparse blocks are hydrated in pass 1.
 segment_sparse_data_ranges :: proc(
 	r: ^Segment_Reader,
 	file_size: u64,
@@ -303,7 +324,7 @@ segment_sparse_data_ranges :: proc(
 	allocator := context.allocator,
 ) -> [dynamic]Byte_Range {
 	ranges := make([dynamic]Byte_Range, 0, len(granules), allocator)
-	if r.dir.sparse_data_len == 0 {
+	if segment_has_lz4_sparse(r) || r.dir.sparse_data_len == 0 {
 		return ranges
 	}
 	for g in granules {

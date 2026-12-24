@@ -555,6 +555,7 @@ run_kql_benchmark :: proc(row_count: u32 = 1_000_000) {
 		batch.payload_put_str(&pb, "host", hosts[(r1 >> 7) & 63])
 		batch.payload_put_i64(&pb, "http.status", status)
 		batch.payload_put_i64(&pb, "latency_ms", lat_ms)
+		batch.payload_put_f64(&pb, "cpu_pct", f64(15 + ((r2 >> 30) & 75)) + 0.25)
 		batch.payload_put_bool(&pb, "is_canary", (r2 & 63) == 0)
 		if i == needle_row {
 			batch.payload_put_str(&pb, "err_msg", "ECONNREFUSED deadlock-shard-7 timeout")
@@ -723,5 +724,177 @@ run_kql_benchmark :: proc(row_count: u32 = 1_000_000) {
 		q4_res.stats.granules_scanned,
 		q4_res.stats.granules_total,
 		f64(q4_res.stats.granules_pruned) * 100.0 / f64(q4_res.stats.granules_total),
+	)
+
+	// 6. KPLN Q5: Full-scan 6-predicate SIMD + POPCNT count across 100% of granules (no time window).
+	dsl_q5 := `@all | kind == span && sev >= 9 && service == "checkout" && latency_ms > 20 && cpu_pct > 25.0 && is_canary == false`
+	plan_q5, emsg5, cok5 := kql.compile_dsl_to_plan(dsl_q5, st.max_ts_ns)
+	assert(cok5, emsg5)
+	defer delete(plan_q5)
+
+	r5_warm, _ := kql.execute_plan(&s, plan_q5[:])
+	kql.query_result_destroy(&r5_warm)
+
+	t_q5 := time.tick_now()
+	q5_res: kql.Query_Result
+	for iter in 0 ..< 5 {
+		r_tmp, rok := kql.execute_plan(&s, plan_q5[:])
+		assert(rok, "Q5 failed")
+		if iter == 4 { q5_res = r_tmp } else { kql.query_result_destroy(&r_tmp) }
+	}
+	defer kql.query_result_destroy(&q5_res)
+	q5_sec := time.duration_seconds(time.tick_since(t_q5)) / 5.0
+	fmt.printfln(
+		"6. KPLN Q5 (SIMD full):   %7.3f ms | %6.1f M rows/s | matched=%d | grans=%d/%d scanned",
+		q5_sec * 1000.0,
+		f64(n) / q5_sec / 1e6,
+		q5_res.matched_rows,
+		q5_res.stats.granules_scanned,
+		q5_res.stats.granules_total,
+	)
+}
+
+// run_compression_benchmark compares uncompressed .kseg v1 (flags=0) against LZ4+byte-shuffle
+// across a realistic observability workload with high-cardinality log bodies, 3 Float64 metrics,
+// and ~15% sparse tail attributes.
+run_compression_benchmark :: proc(row_count: u32 = 2_000_000) {
+	n := int(row_count)
+	fmt.printfln("=== Kiba Compression Benchmark: v1 vs LZ4+Shuffle (%d observability events) ===", n)
+
+	// Pre-build 2048 realistic high-cardinality log bodies (no per-row heap allocs).
+	bodies: [2048]string
+	for i := 0; i < len(bodies); i += 1 {
+		svc := SERVICES[i & 7]
+		reg := REGIONS[(i >> 3) & 3]
+		route := ROUTES[(i >> 5) & 7]
+		status := STATUSES[i % len(STATUSES)]
+		bodies[i] = fmt.aprintf(
+			"level=info service=%s region=%s method=POST route=%s status=%d upstream=payments-cluster-%02d.internal msg=\"request processed cleanly trace_shard=%02d retry=0\"",
+			svc, reg, route, status, i % 16, i % 32,
+		)
+	}
+	defer {
+		for bd in bodies { delete(bd) }
+	}
+
+	ev_batch := batch.batch_init(row_count, n * 256)
+	defer batch.batch_destroy(&ev_batch)
+	pb := batch.payload_builder_init(512)
+	defer batch.payload_builder_destroy(&pb)
+
+	rng := Rng{state = 0x2026_4b49_4241_0004}
+	cur_ts: i64 = 1_735_000_000_000_000_000
+
+	for i := 0; i < n; i += 1 {
+		r1 := rng_next(&rng)
+		r2 := rng_next(&rng)
+		cur_ts += i64(50_000 + (r1 & 0xFFFF))
+
+		status := STATUSES[int((r1 >> 16) % u64(len(STATUSES)))]
+		sev := u8(21 if status >= 500 else (17 if status >= 400 else 9))
+
+		batch.payload_builder_reset(&pb)
+		batch.payload_put_str(&pb, "service", SERVICES[r1 & 7])
+		batch.payload_put_str(&pb, "region", REGIONS[(r1 >> 3) & 3])
+		batch.payload_put_str(&pb, "http.route", ROUTES[(r1 >> 5) & 7])
+		batch.payload_put_str(&pb, "body", bodies[int((r1 >> 12) & 2047)])
+		batch.payload_put_i64(&pb, "http.status", status)
+		batch.payload_put_i64(&pb, "latency_ms", i64(5 + ((r2 >> 4) & 511)))
+		batch.payload_put_f64(&pb, "cpu_pct", f64(15 + ((r2 >> 20) & 75)) + 0.25)
+		batch.payload_put_f64(&pb, "mem_mb", f64(512 + ((r2 >> 28) & 1023)) + 0.5)
+		batch.payload_put_f64(&pb, "duration_s", f64(1 + ((r2 >> 4) & 511)) * 0.001)
+		batch.payload_put_bool(&pb, "is_canary", (r2 & 63) == 0)
+
+		// ~15% of rows carry schema-less sparse tail attributes (realistic retry/error metadata).
+		if (r2 % 20) < 3 {
+			batch.payload_put_str(&pb, "retry_reason", "upstream_connection_reset_by_peer")
+			batch.payload_put_str(&pb, "error_class", "TransientNetworkTimeoutException")
+			batch.payload_put_i64(&pb, "retry_attempt", i64(1 + (r1 & 3)))
+		}
+
+		_ = batch.batch_append(
+			&ev_batch,
+			batch.Event_Envelope{
+				timestamp_ns = cur_ts,
+				shard_key    = r1 & 0xFFFF,
+				kind         = .Log if (r1 & 1) == 0 else .Span,
+				severity     = sev,
+				trace_id     = transmute([16]u8)[2]u64{r1, r2},
+				span_id      = transmute([8]u8)(r1 ~ r2),
+			},
+			batch.payload_builder_bytes(&pb),
+		)
+	}
+
+	raw_total_bytes := u64(n) * u64(size_of(batch.Event_Envelope)) + u64(len(ev_batch.payload_arena))
+
+	opts_v1 := storage.write_options_default()
+	opts_v1.disable_lz4 = true
+	t_v1 := time.tick_now()
+	kseg_v1, stats_v1 := storage.segment_encode_batch(&ev_batch, opts_v1)
+	d_v1 := time.duration_seconds(time.tick_since(t_v1))
+	defer delete(kseg_v1)
+
+	opts_lz4 := storage.write_options_default()
+	opts_lz4.disable_lz4 = false
+	t_lz4 := time.tick_now()
+	kseg_lz4, stats_lz4 := storage.segment_encode_batch(&ev_batch, opts_lz4)
+	d_lz4 := time.duration_seconds(time.tick_since(t_lz4))
+	defer delete(kseg_lz4)
+
+	fmt.printfln("Raw payload+env:          %7.2f MB", f64(raw_total_bytes) / (1024 * 1024))
+	fmt.printfln(
+		"Uncompressed v1 (.kseg):  %7.2f MB (%.2fx vs raw) | sparse=%6.2f MB | flush=%6.1f ms (%5.2f M rows/s)",
+		f64(stats_v1.segment_bytes) / (1024 * 1024),
+		f64(raw_total_bytes) / f64(stats_v1.segment_bytes),
+		f64(stats_v1.sparse_tail_bytes) / (1024 * 1024),
+		d_v1 * 1000.0,
+		f64(n) / d_v1 / 1e6,
+	)
+	fmt.printfln(
+		"LZ4+Shuffle (.kseg):      %7.2f MB (%.2fx vs raw) | sparse=%6.2f MB | flush=%6.1f ms (%5.2f M rows/s)",
+		f64(stats_lz4.segment_bytes) / (1024 * 1024),
+		f64(raw_total_bytes) / f64(stats_lz4.segment_bytes),
+		f64(stats_lz4.sparse_tail_bytes) / (1024 * 1024),
+		d_lz4 * 1000.0,
+		f64(n) / d_lz4 / 1e6,
+	)
+	saved_pct := (1.0 - f64(stats_lz4.segment_bytes)/f64(stats_v1.segment_bytes)) * 100.0
+	fmt.printfln("LZ4 savings vs v1:        %6.1f%% smaller (%.2fx tighter)", saved_pct, f64(stats_v1.segment_bytes)/f64(stats_lz4.segment_bytes))
+
+	// Compare Q1 scan throughput on both segments.
+	r_v1, ok1 := storage.segment_open(kseg_v1[:], false)
+	assert(ok1)
+	r_lz4, ok2 := storage.segment_open(kseg_lz4[:], false)
+	assert(ok2)
+	scratch := storage.scan_scratch_init(int(r_v1.header.granule_rows))
+	defer storage.scan_scratch_destroy(&scratch)
+
+	q1 := query.Segment_Filter {
+		has_min_severity  = true,
+		min_severity      = 17,
+		has_str_eq        = true,
+		str_col           = "service",
+		str_val           = "checkout",
+		has_i64_gt        = true,
+		i64_col           = "latency_ms",
+		i64_min_exclusive = 250,
+	}
+	_ = query.scan_segment(&r_v1, q1, &scratch)
+	t_sv1 := time.tick_now()
+	s1 := query.scan_segment(&r_v1, q1, &scratch)
+	d_sv1 := time.duration_seconds(time.tick_since(t_sv1))
+
+	_ = query.scan_segment(&r_lz4, q1, &scratch)
+	t_slz := time.tick_now()
+	s2 := query.scan_segment(&r_lz4, q1, &scratch)
+	d_slz := time.duration_seconds(time.tick_since(t_slz))
+
+	assert(s1.rows_matched == s2.rows_matched)
+	fmt.printfln(
+		"Scan Q1 (matched=%d): v1=%.3f ms (%.1f M/s) | LZ4=%.3f ms (%.1f M/s)",
+		s1.rows_matched,
+		d_sv1 * 1000.0, f64(n) / d_sv1 / 1e6,
+		d_slz * 1000.0, f64(n) / d_slz / 1e6,
 	)
 }

@@ -336,13 +336,11 @@ scan_single_segment :: proc(
 		grp_col_idx := make([]int, len(p.groups), allocator)
 		agg_col_idx := make([]int, len(p.aggs), allocator)
 		agg_pres := make([][]u64, len(p.aggs), allocator)
-		agg_f64 := make([][]f64, len(p.aggs), allocator)
 		rate_masks := make([][MAX_GRANULE_WORDS]u64, len(p.aggs) if mode == .Aggregate else 0, allocator)
 		defer {
 			delete(grp_col_idx, allocator)
 			delete(agg_col_idx, allocator)
 			delete(agg_pres, allocator)
-			delete(agg_f64, allocator)
 			delete(rate_masks, allocator)
 		}
 
@@ -362,12 +360,12 @@ scan_single_segment :: proc(
 				if ci, found := storage.segment_find_col(r, cname); found {
 					agg_col_idx[ai] = ci
 					agg_pres[ai], _ = storage.segment_col_presence(r, ci)
-					if batch.Attr_Type(r.col_descs[ci].attr_type) == .Float64 {
-						agg_f64[ai], _ = storage.segment_col_f64_values(r, ci)
-					}
 				}
 			}
 		}
+
+		gc := granule_cache_init(r, max_depth, allocator)
+		defer granule_cache_destroy(&gc, allocator)
 
 		// Lazy O(1) dictionary-ID-to-group-index map: populates Agg_Table only for dict IDs
 		// that actually match at least one row (avoiding empty phantom groups).
@@ -382,8 +380,8 @@ scan_single_segment :: proc(
 			if ci >= 0 && batch.Attr_Type(r.col_descs[ci].attr_type) == .String {
 				fast_dict_col = ci
 				fast_dict_pres, _ = storage.segment_col_presence(r, ci)
-				fast_dict_offs, fast_dict_bytes, _ = storage.segment_col_str_dict(r, ci)
-				dc := len(fast_dict_offs) - 1
+				fast_dict_offs, fast_dict_bytes = gc_ensure_str_dict(&gc, r, ci, allocator)
+				dc := max(0, len(fast_dict_offs) - 1)
 				dict_to_gidx = make([]u32, dc, allocator)
 				for d := 0; d < dc; d += 1 {
 					dict_to_gidx[d] = DICT_UNSEEN
@@ -391,9 +389,6 @@ scan_single_segment :: proc(
 			}
 		}
 		defer delete(dict_to_gidx, allocator)
-
-		gc := granule_cache_init(r, max_depth, allocator)
-		defer granule_cache_destroy(&gc, allocator)
 
 		seg_scanned_any := false
 		for g := 0; g < len(r.granules); g += 1 {
@@ -425,18 +420,7 @@ scan_single_segment :: proc(
 
 			if has_time && (gm.min_ts_ns < t_start || gm.max_ts_ns > t_end) {
 				ts_slice := gc_ensure_ts(&gc, r)
-				for w := 0; w < w_n; w += 1 {
-					word := sel_mask[w]
-					for word != 0 {
-						bit := int(bits.count_trailing_zeros(word))
-						li := w*64 + bit
-						t := ts_slice[li]
-						if t < t_start || t > t_end {
-							sel_mask[w] &= ~(u64(1) << uint(bit))
-						}
-						word &= word - 1
-					}
-				}
+				simd_and_i64_range(ts_slice, t_start, t_end, sel_mask)
 			}
 
 			if filter_vb {
@@ -476,8 +460,13 @@ scan_single_segment :: proc(
 					}
 				}
 				for _, ai in p.aggs {
-					if ci := agg_col_idx[ai]; ci >= 0 && batch.Attr_Type(r.col_descs[ci].attr_type) == .Int64 {
-						_ = gc_ensure_i64(&gc, r, ci, allocator)
+					if ci := agg_col_idx[ai]; ci >= 0 {
+						at := batch.Attr_Type(r.col_descs[ci].attr_type)
+						if at == .Int64 {
+							_ = gc_ensure_i64(&gc, r, ci, allocator)
+						} else if at == .Float64 {
+							_ = gc_ensure_f64(&gc, r, ci, allocator)
+						}
 					}
 				}
 
@@ -535,7 +524,7 @@ scan_single_segment :: proc(
 										if at == .Int64 {
 											agg_slot_add_num(&gstate.slots[ai], aop, f64(gc.col_i64[ci][li]))
 										} else if at == .Float64 {
-											agg_slot_add_num(&gstate.slots[ai], aop, agg_f64[ai][r0 + li])
+											agg_slot_add_num(&gstate.slots[ai], aop, gc.col_f64[ci][li])
 										}
 									}
 								} else if num_val, has_num := extract_segment_num(r, &gc, -1, p, ag, li, r0 + li); has_num {
@@ -568,7 +557,7 @@ scan_single_segment :: proc(
 											if at == .Int64 {
 												agg_slot_add_num(&gstate.slots[ai], aop, f64(gc.col_i64[ci][li]))
 											} else if at == .Float64 {
-												agg_slot_add_num(&gstate.slots[ai], aop, agg_f64[ai][r0 + li])
+												agg_slot_add_num(&gstate.slots[ai], aop, gc.col_f64[ci][li])
 											}
 										}
 									} else if num_val, has_num := extract_segment_num(r, &gc, -1, p, ag, li, r0 + li); has_num {
@@ -602,12 +591,13 @@ scan_single_segment :: proc(
 									if ci := grp_col_idx[gi]; ci >= 0 && batch.Attr_Type(r.col_descs[ci].attr_type) == .String {
 										pres, _ := storage.segment_col_presence(r, ci)
 										if storage.bitset_get(pres, abs_row) {
-											offs, bytes, _ := storage.segment_col_str_dict(r, ci)
+											offs, bytes := gc_ensure_str_dict(&gc, r, ci, allocator)
 											part = storage.segment_col_str_dict_value(offs, bytes, gc.col_str[ci][li])
 										}
 									} else {
 										gname := plan_pool_str(p, u32(gspec.key_off), u32(gspec.key_len))
-										sp := storage.segment_row_sparse_payload(r, u32(abs_row))
+										sp_view := gc_ensure_sparse(&gc, r)
+										sp := storage.sparse_granule_row(sp_view, li)
 										it := batch.payload_iter_init(sp)
 										for f in batch.payload_iter_next(&it) {
 											if f.key == gname && f.value.type == .String {
@@ -650,8 +640,9 @@ scan_single_segment :: proc(
 				ts_slice := gc_ensure_ts(&gc, r)
 				for ci := 0; ci < len(r.col_descs); ci += 1 {
 					#partial switch batch.Attr_Type(r.col_descs[ci].attr_type) {
-					case .Int64:  _ = gc_ensure_i64(&gc, r, ci, allocator)
-					case .String: _ = gc_ensure_str(&gc, r, ci, allocator)
+					case .Int64:   _ = gc_ensure_i64(&gc, r, ci, allocator)
+					case .Float64: _ = gc_ensure_f64(&gc, r, ci, allocator)
+					case .String:  _ = gc_ensure_str(&gc, r, ci, allocator)
 					}
 				}
 

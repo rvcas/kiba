@@ -147,8 +147,8 @@ main :: proc() {
 		return
 	}
 
-	if len(os.args) >= 2 && (os.args[1] == "bench" || os.args[1] == "bench-shard" || os.args[1] == "bench-kql") {
-		rows := u32(1_000_000)
+	if len(os.args) >= 2 && (os.args[1] == "bench" || os.args[1] == "bench-shard" || os.args[1] == "bench-kql" || os.args[1] == "bench-compress") {
+		rows := u32(2_000_000) if os.args[1] == "bench-compress" else u32(1_000_000)
 		if len(os.args) >= 3 {
 			parsed, ok := strconv.parse_u64(os.args[2])
 			if !ok || parsed == 0 || parsed > u64(max(u32)) {
@@ -158,9 +158,10 @@ main :: proc() {
 			rows = u32(parsed)
 		}
 		switch os.args[1] {
-		case "bench-shard": bench.run_shard_benchmark(rows)
-		case "bench-kql":   bench.run_kql_benchmark(rows)
-		case:               bench.run_kseg_benchmark(rows)
+		case "bench-shard":    bench.run_shard_benchmark(rows)
+		case "bench-kql":      bench.run_kql_benchmark(rows)
+		case "bench-compress": bench.run_compression_benchmark(rows)
+		case:                  bench.run_kseg_benchmark(rows)
 		}
 		return
 	}

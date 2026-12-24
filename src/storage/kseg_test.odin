@@ -1,5 +1,7 @@
 package storage
 
+import "core:fmt"
+import "core:slice"
 import "core:testing"
 import "../batch"
 
@@ -244,3 +246,101 @@ test_kseg_dynamic_shredding_roundtrip_and_checksum :: proc(t: ^testing.T) {
 	_, bad_ok := segment_open(raw[:], true)
 	testing.expect(t, !bad_ok, "corrupted .kseg must fail checksum check")
 }
+
+@(test)
+test_kseg_v1_vs_lz4_compat_and_compression :: proc(t: ^testing.T) {
+	n :: 256
+	b := batch.batch_init(n, n * 300)
+	defer batch.batch_destroy(&b)
+	pb := batch.payload_builder_init(256)
+	defer batch.payload_builder_destroy(&pb)
+
+	for i := 0; i < n; i += 1 {
+		batch.payload_builder_reset(&pb)
+		batch.payload_put_str(&pb, "service", "checkout" if i % 2 == 0 else "search")
+		// High-cardinality log bodies (>4 KiB total dict) that compress heavily with LZ4.
+		body := "INFO handled HTTP POST /v1/checkout/orders status=200 upstream=payments.internal region=us-east-1 msg=request_ok"
+		if i % 4 == 0 {
+			body = "WARN retrying HTTP POST /v1/checkout/orders status=503 upstream=payments.internal region=us-west-2 msg=upstream_timeout"
+		}
+		batch.payload_put_str(&pb, "body", body)
+		// Unique per-row message variant to push dict bytes well past 4 KiB.
+		if i < 96 {
+			uniq_msg := fmt.tprintf("INFO request_id=req-%06d service=checkout route=/v1/checkout/orders/confirm status=200 region=us-east-1", i)
+			batch.payload_put_str(&pb, "detail", uniq_msg)
+		}
+		batch.payload_put_f64(&pb, "cpu_pct", f64(25 + (i % 40)) + 0.25)
+		batch.payload_put_f64(&pb, "duration_s", f64(i % 10) * 0.125)
+		batch.payload_put_i64(&pb, "http.status", 200 if i % 4 != 0 else 503)
+
+		// Leave middle granule (rows 64..127) with NO sparse tail to exercise empty sparse blocks!
+		if (i < 64 || i >= 128) && (i % 4 == 0) {
+			batch.payload_put_str(&pb, "rare_trace_note", "retrying upstream connection pool after transient reset")
+			batch.payload_put_i64(&pb, "rare_attempt", i64(1 + (i % 3)))
+		}
+
+		_ = batch.batch_append(
+			&b,
+			batch.Event_Envelope{
+				timestamp_ns = i64(1_700_000_000_000_000_000 + i * 1_000_000),
+				shard_key    = u64(i),
+				kind         = .Log,
+				severity     = 9 if i % 4 != 0 else 17,
+			},
+			batch.payload_builder_bytes(&pb),
+		)
+	}
+
+	opts_v1 := write_options_default()
+	opts_v1.granule_rows = 64
+	opts_v1.promote_pct = 15
+	opts_v1.disable_lz4 = true
+
+	opts_lz4 := opts_v1
+	opts_lz4.disable_lz4 = false
+
+	raw_v1, stats_v1 := segment_encode_batch(&b, opts_v1)
+	defer delete(raw_v1)
+	raw_lz4, stats_lz4 := segment_encode_batch(&b, opts_lz4)
+	defer delete(raw_lz4)
+
+	r_v1, ok_v1 := segment_open(raw_v1[:], true)
+	testing.expect(t, ok_v1, "v1 uncompressed segment_open must succeed")
+	testing.expect_value(t, r_v1.header.flags, u16(0))
+
+	r_lz4, ok_lz4 := segment_open(raw_lz4[:], true)
+	testing.expect(t, ok_lz4, "LZ4 compressed segment_open must succeed")
+	testing.expect_value(t, r_lz4.header.flags, KSEG_KNOWN_FLAGS)
+
+	testing.expect(
+		t,
+		stats_lz4.segment_bytes < stats_v1.segment_bytes,
+		fmt.tprintf("expected LZ4 segment (%dB) smaller than v1 (%dB)", stats_lz4.segment_bytes, stats_v1.segment_bytes),
+	)
+
+	// Reconstruct both segments into Event_Batches and verify exact payload/envelope equality.
+	rec_v1 := batch.batch_init(n, n * 300)
+	defer batch.batch_destroy(&rec_v1)
+	rec_lz4 := batch.batch_init(n, n * 300)
+	defer batch.batch_destroy(&rec_lz4)
+
+	scratch := scan_scratch_init(64)
+	defer scan_scratch_destroy(&scratch)
+
+	testing.expect(t, segment_reconstruct_into_batch(&r_v1, &rec_v1, &scratch))
+	testing.expect(t, segment_reconstruct_into_batch(&r_lz4, &rec_lz4, &scratch))
+	testing.expect_value(t, rec_v1.count, u32(n))
+	testing.expect_value(t, rec_lz4.count, u32(n))
+	testing.expect(t, slice.equal(rec_v1.timestamps_ns[:n], rec_lz4.timestamps_ns[:n]))
+	testing.expect(t, slice.equal(rec_v1.severities[:n], rec_lz4.severities[:n]))
+	testing.expect(t, slice.equal(rec_v1.payload_arena[:], rec_lz4.payload_arena[:]))
+
+	// Verify cold .kmeta extraction + single-pass sparse range check on LZ4 segment.
+	meta, mok := segment_extract_cold_meta(raw_lz4[:])
+	defer delete(meta)
+	testing.expect(t, mok, "cold meta extraction must succeed for LZ4 segment")
+	empty_sp := segment_sparse_data_ranges(&r_lz4, u64(len(raw_lz4)), []u32{0, 1, 2, 3})
+	defer delete(empty_sp)
+	testing.expect_value(t, len(empty_sp), 0)
+}
+

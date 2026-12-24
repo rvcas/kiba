@@ -1049,14 +1049,21 @@ export_granule_wire :: proc(
 		return false, false
 	}
 
+	sp_view, sp_ok := storage.segment_decode_sparse_granule(r, g, &scratch.sparse_buf)
+	if !sp_ok {
+		return false, false
+	}
+
 	Col_Cache :: struct {
 		name:         string,
 		attr_type:    batch.Attr_Type,
 		presence:     []u64,
-		f64_vals:     []f64,
+		f64_slice:    []f64,
+		f64_gran:     []f64,
 		bool_bits:    []u64,
 		dict_offsets: []u32,
 		dict_bytes:   []u8,
+		dict_buf:     [dynamic]u8,
 		i64_gran:     []i64,
 		str_gran:     []u32,
 	}
@@ -1064,10 +1071,13 @@ export_granule_wire :: proc(
 	defer {
 		for &c in caches {
 			delete(c.i64_gran, allocator)
+			delete(c.f64_gran, allocator)
 			delete(c.str_gran, allocator)
+			delete(c.dict_buf)
 		}
 		delete(caches, allocator)
 	}
+	has_lz4_f64 := storage.segment_has_lz4_f64(r)
 	for ci := 0; ci < pc; ci += 1 {
 		desc := r.col_descs[ci]
 		c := &caches[ci]
@@ -1086,11 +1096,14 @@ export_granule_wire :: proc(
 			}
 			copy(c.i64_gran[:rc], scratch.i64_buf[:rc])
 		case .Float64:
-			vals, vok := storage.segment_col_f64_values(r, ci)
+			if has_lz4_f64 {
+				c.f64_gran = make([]f64, gran_rows, allocator)
+			}
+			vals, vok := storage.segment_decode_f64_granule_into(r, ci, g, c.f64_gran, &scratch.tmp_bytes)
 			if !vok {
 				return false, false
 			}
-			c.f64_vals = vals
+			c.f64_slice = vals
 		case .Bool:
 			bits, bok := storage.segment_col_bool_bits(r, ci)
 			if !bok {
@@ -1098,7 +1111,8 @@ export_granule_wire :: proc(
 			}
 			c.bool_bits = bits
 		case .String:
-			offs, dbytes, dok := storage.segment_col_str_dict(r, ci)
+			c.dict_buf = make([dynamic]u8, 0, 0, allocator)
+			offs, dbytes, dok := storage.segment_col_str_dict_decode(r, ci, &c.dict_buf)
 			if !dok {
 				return false, false
 			}
@@ -1135,7 +1149,7 @@ export_granule_wire :: proc(
 			case .Int64:
 				batch.payload_put_i64(pb, c.name, c.i64_gran[li])
 			case .Float64:
-				batch.payload_put_f64(pb, c.name, c.f64_vals[abs])
+				batch.payload_put_f64(pb, c.name, c.f64_slice[li])
 			case .Bool:
 				batch.payload_put_bool(pb, c.name, storage.bitset_get(c.bool_bits, abs))
 			case .String:
@@ -1143,7 +1157,7 @@ export_granule_wire :: proc(
 			case .Null:
 			}
 		}
-		sp := storage.segment_row_sparse_payload(r, u32(abs))
+		sp := storage.sparse_granule_row(sp_view, li)
 		if len(sp) > 0 {
 			it := batch.payload_iter_init(sp)
 			for f in batch.payload_iter_next(&it) {

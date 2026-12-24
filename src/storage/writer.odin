@@ -1,5 +1,6 @@
 package storage
 
+import "base:runtime"
 import "core:math/bits"
 import "core:mem"
 import "core:os"
@@ -8,12 +9,13 @@ import "../batch"
 
 // Write_Options configures dynamic schema-less shredding and granule sizing during flush.
 Write_Options :: struct {
-	granule_rows:         u32, // rows per granule (default 8192)
-	promote_pct:          u32, // minimum % of rows containing a key to promote it (default 10)
-	max_promoted_cols:    u32, // cap on promoted columns per segment (default 256)
-	trace_bloom_blocks:   u32, // split-block bloom blocks per granule for trace_id (default 256)
-	trigram_bloom_blocks: u32, // split-block bloom blocks per granule for substring ~= search (default 128)
-	str_bloom_blocks:     u16, // split-block bloom blocks per granule for promoted strings (default 16)
+	granule_rows:         u32,  // rows per granule (default 8192)
+	promote_pct:          u32,  // minimum % of rows containing a key to promote it (default 10)
+	max_promoted_cols:    u32,  // cap on promoted columns per segment (default 256)
+	trace_bloom_blocks:   u32,  // split-block bloom blocks per granule for trace_id (default 256)
+	trigram_bloom_blocks: u32,  // split-block bloom blocks per granule for substring ~= search (default 128)
+	str_bloom_blocks:     u16,  // split-block bloom blocks per granule for promoted strings (default 16)
+	disable_lz4:          bool, // emit uncompressed v1 sections (flags == 0) when true
 }
 
 write_options_default :: proc() -> Write_Options {
@@ -24,6 +26,7 @@ write_options_default :: proc() -> Write_Options {
 		trace_bloom_blocks   = DEFAULT_TRACE_BLOOM_BLOCKS,
 		trigram_bloom_blocks = DEFAULT_TRIGRAM_BLOOM_BLOCKS,
 		str_bloom_blocks     = DEFAULT_STR_BLOOM_BLOCKS,
+		disable_lz4          = false,
 	}
 }
 
@@ -568,6 +571,17 @@ segment_encode_batch :: proc(
 	key_names_blob := make([dynamic]u8, 0, promoted_count*16, allocator)
 	defer delete(key_names_blob)
 
+	seg_flags: u16 = 0
+	if !cfg.disable_lz4 {
+		seg_flags = KSEG_FLAG_LZ4_SPARSE | KSEG_FLAG_LZ4_STR_DICT | KSEG_FLAG_LZ4_F64
+	}
+	lz4_scratch := make([dynamic]u8, 0, 0, allocator)
+	tmp_block := make([dynamic]u8, 0, 0, allocator)
+	defer {
+		delete(lz4_scratch)
+		delete(tmp_block)
+	}
+
 	for &c, ci in cols {
 		desc := Promoted_Col_Desc {
 			name_offset = u32(len(key_names_blob)),
@@ -679,7 +693,28 @@ segment_encode_batch :: proc(
 			}
 
 			desc.granule_index_offset = append_slice_aligned(&out_bytes, zones, 64)
-			desc.data_offset = append_slice_aligned(&out_bytes, c.f64_vals, 64)
+			if (seg_flags & KSEG_FLAG_LZ4_F64) != 0 {
+				blocks := make([]Block_Ref, gran_count, allocator)
+				defer delete(blocks, allocator)
+				for g := 0; g < gran_count; g += 1 {
+					r0 := g * gran_rows
+					r1 := min(n, r0 + gran_rows)
+					rc := r1 - r0
+					raw_n := rc * 8
+					if len(tmp_block) < raw_n {
+						resize(&tmp_block, raw_n)
+					}
+					f64_shuffle_encode(c.f64_vals[r0:r1], tmp_block[:raw_n])
+					boff := append_padding(&out_bytes, 8)
+					_ = block_compress_framed(tmp_block[:raw_n], &out_bytes, &lz4_scratch, 64)
+					blen := u32(u64(len(out_bytes)) - boff)
+					blocks[g] = Block_Ref{offset = boff, len = blen}
+				}
+				desc.block_index_offset = append_slice_aligned(&out_bytes, blocks, 64)
+				desc.data_offset = 0
+			} else {
+				desc.data_offset = append_slice_aligned(&out_bytes, c.f64_vals, 64)
+			}
 
 		case .Bool:
 			desc.data_offset = append_slice_aligned(&out_bytes, c.bool_bits, 64)
@@ -781,8 +816,15 @@ segment_encode_batch :: proc(
 			desc.granule_index_offset = append_slice_aligned(&out_bytes, blooms, 64)
 			desc.block_index_offset = append_slice_aligned(&out_bytes, blocks, 64)
 			desc.data_offset = append_slice_aligned(&out_bytes, c.dict_offsets[:], 64)
-			desc.aux_offset = append_slice_aligned(&out_bytes, c.dict_bytes[:], 64)
-			desc.aux_len = u64(len(c.dict_bytes))
+			if (seg_flags & KSEG_FLAG_LZ4_STR_DICT) != 0 {
+				aux_off := append_padding(&out_bytes, 8)
+				_ = block_compress_framed(c.dict_bytes[:], &out_bytes, &lz4_scratch, 256)
+				desc.aux_offset = aux_off
+				desc.aux_len = u64(len(out_bytes)) - aux_off
+			} else {
+				desc.aux_offset = append_slice_aligned(&out_bytes, c.dict_bytes[:], 64)
+				desc.aux_len = u64(len(c.dict_bytes))
+			}
 
 		case .Null:
 			unreachable()
@@ -796,9 +838,48 @@ segment_encode_batch :: proc(
 		dir.trigram_bloom_blocks_per_gran = u32(tri_bpg)
 		dir.trigram_bloom_offset = append_slice_aligned(&out_bytes, trigram_blooms, 64)
 	}
-	dir.sparse_offsets_offset = append_slice_aligned(&out_bytes, sparse_offsets, 64)
-	dir.sparse_data_offset = append_slice_aligned(&out_bytes, sparse_data[:], 64)
-	dir.sparse_data_len = u64(len(sparse_data))
+	sparse_tail_disk_bytes: u64 = 0
+	if (seg_flags & KSEG_FLAG_LZ4_SPARSE) != 0 {
+		sparse_blocks := make([]Block_Ref, gran_count, allocator)
+		defer delete(sparse_blocks, allocator)
+		for g := 0; g < gran_count; g += 1 {
+			r0 := g * gran_rows
+			r1 := min(n, r0 + gran_rows)
+			rc := r1 - r0
+			sp0 := sparse_offsets[r0]
+			sp1 := sparse_offsets[r1]
+			if sp1 == sp0 {
+				sparse_blocks[g] = Block_Ref{}
+				continue
+			}
+			offs_bytes := (rc + 1) * 4
+			data_bytes := int(sp1 - sp0)
+			raw_n := offs_bytes + data_bytes
+			if len(tmp_block) < raw_n {
+				resize(&tmp_block, raw_n)
+			}
+			local_offs := slice.reinterpret([]u32, tmp_block[:offs_bytes])
+			for i := 0; i <= rc; i += 1 {
+				local_offs[i] = sparse_offsets[r0 + i] - sp0
+			}
+			if data_bytes > 0 {
+				mem.copy(&tmp_block[offs_bytes], &sparse_data[sp0], data_bytes)
+			}
+			boff := append_padding(&out_bytes, 8)
+			_ = block_compress_framed(tmp_block[:raw_n], &out_bytes, &lz4_scratch, 64)
+			blen := u32(u64(len(out_bytes)) - boff)
+			sparse_blocks[g] = Block_Ref{offset = boff, len = blen}
+			sparse_tail_disk_bytes += u64(blen)
+		}
+		dir.sparse_offsets_offset = append_slice_aligned(&out_bytes, sparse_blocks, 64)
+		dir.sparse_data_offset = 0
+		dir.sparse_data_len = sparse_tail_disk_bytes
+	} else {
+		dir.sparse_offsets_offset = append_slice_aligned(&out_bytes, sparse_offsets, 64)
+		dir.sparse_data_offset = append_slice_aligned(&out_bytes, sparse_data[:], 64)
+		dir.sparse_data_len = u64(len(sparse_data))
+		sparse_tail_disk_bytes = u64(len(sparse_data))
+	}
 
 	dir.col_descs_offset = append_slice_aligned(&out_bytes, col_descs, 64)
 	dir.key_names_offset = append_slice_aligned(&out_bytes, key_names_blob[:], 64)
@@ -811,7 +892,7 @@ segment_encode_batch :: proc(
 	hdr := Segment_Header {
 		magic              = KSEG_MAGIC,
 		version            = KSEG_FORMAT_VERSION,
-		flags              = 0,
+		flags              = seg_flags,
 		row_count          = u64(n),
 		min_ts_ns          = sorted_ts[0],
 		max_ts_ns          = sorted_ts[n-1],
@@ -823,12 +904,28 @@ segment_encode_batch :: proc(
 	}
 	mem.copy(&out_bytes[0], &hdr, size_of(Segment_Header))
 
+	// Guarantee 64-byte cache-line alignment on the returned .kseg buffer even when backed
+	// by byte-granular allocators (e.g. rollback stack / test tracking allocator).
+	if len(out_bytes) > 0 && (uintptr(raw_data(out_bytes)) & 63) != 0 {
+		aligned, aerr := mem.alloc_bytes_non_zeroed(len(out_bytes), 64, allocator)
+		if aerr == nil {
+			mem.copy(raw_data(aligned), raw_data(out_bytes), len(out_bytes))
+			delete(out_bytes)
+			out_bytes = transmute([dynamic]u8)runtime.Raw_Dynamic_Array {
+				data      = raw_data(aligned),
+				len       = len(aligned),
+				cap       = len(aligned),
+				allocator = allocator,
+			}
+		}
+	}
+
 	stats = Write_Stats {
 		row_count          = u64(n),
 		granule_count      = u32(gran_count),
 		promoted_col_count = u32(promoted_count),
 		raw_payload_bytes  = raw_payload_bytes,
-		sparse_tail_bytes  = u64(len(sparse_data)),
+		sparse_tail_bytes  = sparse_tail_disk_bytes,
 		segment_bytes      = u64(len(out_bytes)),
 	}
 	return out_bytes, stats

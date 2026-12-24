@@ -187,7 +187,7 @@ execute_cold_segments :: proc(
 		hok := shard.cold_segment_hydrate(s, &cs, ranges[:])
 		delete(ranges)
 
-		if hok && need_sparse && r.dir.sparse_data_len > 0 {
+		if hok && need_sparse && !storage.segment_has_lz4_sparse(r) && r.dir.sparse_data_len > 0 {
 			sp_ranges := storage.segment_sparse_data_ranges(r, cs.file_size, surviving[:], allocator)
 			if len(sp_ranges) > 0 {
 				hok = shard.cold_segment_hydrate(s, &cs, sp_ranges[:])

@@ -1,5 +1,6 @@
 package query
 
+import "core:strings"
 import "../batch"
 import "../storage"
 
@@ -305,6 +306,10 @@ scan_segment :: proc(
 			}
 		}
 
+		// Decode sparse tail once per granule if any filter needs unpromoted keys.
+		sp_view: storage.Sparse_Granule_View
+		sp_decoded := false
+
 		// Late-materialized promoted String equality filter (SIMD-unpacked integer dict-ID comparison!).
 		if str_col_idx >= 0 {
 			dict_ids, dok := storage.segment_decode_str_ids_granule(r, str_col_idx, g, scratch)
@@ -334,10 +339,16 @@ scan_segment :: proc(
 				continue
 			}
 		} else if str_in_sparse {
+			sp_ok: bool
+			sp_view, sp_ok = storage.segment_decode_sparse_granule(r, g, &scratch.sparse_buf)
+			if !sp_ok {
+				continue
+			}
+			sp_decoded = true
 			out_n := 0
 			for i := 0; i < sel_n; i += 1 {
 				li := sel[i]
-				sp := storage.segment_row_sparse_payload(r, u32(r0)+li)
+				sp := storage.sparse_granule_row(sp_view, int(li))
 				if sparse_match_str_eq(sp, f.str_col, f.str_val) {
 					sel[out_n] = li
 					out_n += 1
@@ -379,10 +390,18 @@ scan_segment :: proc(
 				continue
 			}
 		} else if i64_in_sparse {
+			if !sp_decoded {
+				sp_ok: bool
+				sp_view, sp_ok = storage.segment_decode_sparse_granule(r, g, &scratch.sparse_buf)
+				if !sp_ok {
+					continue
+				}
+				sp_decoded = true
+			}
 			out_n := 0
 			for i := 0; i < sel_n; i += 1 {
 				li := sel[i]
-				sp := storage.segment_row_sparse_payload(r, u32(r0)+li)
+				sp := storage.sparse_granule_row(sp_view, int(li))
 				if sparse_match_i64_gt(sp, f.i64_col, f.i64_min_exclusive) {
 					sel[out_n] = li
 					out_n += 1
@@ -422,7 +441,9 @@ aggregate_group_by_str_dict :: proc(
 		return {}, false
 	}
 
-	offsets, bytes, dok := storage.segment_col_str_dict(r, gidx)
+	dict_buf: [dynamic]u8
+	defer delete(dict_buf)
+	offsets, bytes, dok := storage.segment_col_str_dict_decode(r, gidx, &dict_buf)
 	if !dok {
 		return {}, false
 	}
@@ -437,8 +458,11 @@ aggregate_group_by_str_dict :: proc(
 	agg.counts = make([]u64, dict_n, allocator)
 	agg.sums = make([]i64, dict_n, allocator)
 	agg.maxs = make([]i64, dict_n, allocator)
+	own_names := len(dict_buf) > 0
+	agg.owns_names = own_names
 	for i := 0; i < dict_n; i += 1 {
-		agg.group_names[i] = storage.segment_col_str_dict_value(offsets, bytes, u32(i))
+		nm := storage.segment_col_str_dict_value(offsets, bytes, u32(i))
+		agg.group_names[i] = strings.clone(nm, allocator) if own_names else nm
 		agg.maxs[i] = min(i64)
 	}
 
