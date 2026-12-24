@@ -16,7 +16,7 @@ concurrency:
 env:
   ODIN_VERSION: dev-2026-12
   JUST_VERSION: 1.60.0
-  GO_VERSION: "1.24"
+  GO_VERSION: "1.26"
 
 jobs:
   engine-and-cluster:
@@ -26,10 +26,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Enforce zero third-party Go dependencies
+      - name: Enforce zero external Odin dependencies
         run: |
-          if [ -f go.sum ] || [ -f deploy/operator/go.sum ]; then
-            echo "ERROR: Unexpected go.sum found! Kiba targets zero third-party Go dependencies."
+          set -euo pipefail
+          BAD_IMPORTS="$(grep -rnE '^\s*import\s+([a-zA-Z0-9_]+\s+)?"' src/ | grep -vE '"\s*(core:|base:|\.\./|\./|(batch|bench|kql|query|server|shard|storage)"$)' || true)"
+          if [ -n "${BAD_IMPORTS}" ]; then
+            echo "ERROR: Unexpected external Odin imports found in src/:"
+            echo "${BAD_IMPORTS}"
             exit 1
           fi
 
@@ -37,7 +40,10 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            deploy/operator/go.sum
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -101,7 +107,12 @@ jobs:
       - name: Build embedded Web UI bundle
         run: just ui-build
 
-      - name: Unit tests (Odin memory-tracked + Go -race + Operator -race)
+      - name: Verify Go module integrity
+        run: |
+          go mod verify
+          cd deploy/operator && go mod verify
+
+      - name: Unit tests (Odin memory-tracked + Go -race + Operator -race + TS/Python SDKs)
         run: just test
 
       - name: Live 3-shard Go gateway <-> Odin shard cluster integration test

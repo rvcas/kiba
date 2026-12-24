@@ -41,6 +41,7 @@ gateway:
   service:
     type: ClusterIP
     port: 8080
+    grpcPort: 4317
   resources:
     requests:
       cpu: "250m"

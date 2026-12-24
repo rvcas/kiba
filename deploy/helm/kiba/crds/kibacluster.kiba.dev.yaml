@@ -121,6 +121,9 @@ spec:
                     port:
                       type: integer
                       default: 8080
+                    grpcPort:
+                      type: integer
+                      default: 4317
             status:
               type: object
               properties:

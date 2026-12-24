@@ -13,6 +13,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -538,6 +539,7 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
+	grpcAddr := flag.String("grpc-addr", ":4317", "OTLP/gRPC listen address (empty disables gRPC server)")
 	adminAddr := flag.String("admin-addr", "", "Optional dedicated HTTP listen address for /v1/admin/* (disables admin routes on -addr)")
 	adminToken := flag.String("admin-token", os.Getenv("KIBA_ADMIN_TOKEN"), "Optional bearer token required for POST /v1/admin/* (falls back to KIBA_ADMIN_TOKEN)")
 	shardsFlag := flag.String("shards", "127.0.0.1:9100", "Comma-separated Odin shard host:port addresses")
@@ -585,16 +587,45 @@ func main() {
 		}
 	}
 
+	var (
+		grpcSrv *otlp.GRPCServer
+		grpcLis net.Listener
+	)
+	if *grpcAddr != "" {
+		lis, err := net.Listen("tcp", *grpcAddr)
+		if err != nil {
+			log.Fatalf("OTLP/gRPC listen %s failed: %v", *grpcAddr, err)
+		}
+		grpcLis = lis
+		grpcSrv = otlp.NewGRPCServer(func(protocol string, events []wire.IngestEvent) error {
+			res, err := coord.Ingest(events)
+			if err != nil {
+				reg.RecordIngest(protocol, 0, err)
+				return err
+			}
+			reg.RecordIngest(protocol, res.TotalWritten, nil)
+			return nil
+		})
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	go func() {
-		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d ui-readonly=%v admin-addr=%q admin-auth=%v",
-			*addr, shardAddrs, coord.ReplicationFactor(), *uiReadonly, *adminAddr, *adminToken != "")
+		log.Printf("kiba-gateway listening on %s -> shards=%v rf=%d grpc-addr=%q ui-readonly=%v admin-addr=%q admin-auth=%v",
+			*addr, shardAddrs, coord.ReplicationFactor(), *grpcAddr, *uiReadonly, *adminAddr, *adminToken != "")
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
 	}()
+	if grpcSrv != nil {
+		go func() {
+			log.Printf("kiba-gateway OTLP/gRPC listening on %s", grpcLis.Addr().String())
+			if err := grpcSrv.Serve(grpcLis); err != nil {
+				log.Printf("OTLP/gRPC server stopped: %v", err)
+			}
+		}()
+	}
 	if adminSrv != nil {
 		go func() {
 			log.Printf("kiba-gateway admin listener on %s", *adminAddr)
@@ -610,5 +641,17 @@ func main() {
 	_ = srv.Shutdown(shutdownCtx)
 	if adminSrv != nil {
 		_ = adminSrv.Shutdown(shutdownCtx)
+	}
+	if grpcSrv != nil {
+		done := make(chan struct{})
+		go func() {
+			grpcSrv.GracefulStop()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-shutdownCtx.Done():
+			grpcSrv.Stop()
+		}
 	}
 }

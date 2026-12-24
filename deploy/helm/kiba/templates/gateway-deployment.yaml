@@ -33,6 +33,8 @@ spec:
           args:
             - "-addr"
             - ":{{ .Values.gateway.service.port }}"
+            - "-grpc-addr"
+            - ":{{ .Values.gateway.service.grpcPort | default 4317 }}"
             - "-shards"
             - "{{ include "kiba.shardEndpoints" . }}"
             - "-rf"
@@ -40,6 +42,8 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.gateway.service.port }}
+            - name: otlp-grpc
+              containerPort: {{ .Values.gateway.service.grpcPort | default 4317 }}
           readinessProbe:
             httpGet:
               path: /healthz

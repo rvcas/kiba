@@ -1,5 +1,11 @@
 package api
 
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
 const (
 	Group      = "kiba.dev"
 	Version    = "v1alpha1"
@@ -8,23 +14,14 @@ const (
 	Plural     = "kibaclusters"
 )
 
-type OwnerReference struct {
-	APIVersion         string `json:"apiVersion"`
-	Kind               string `json:"kind"`
-	Name               string `json:"name"`
-	UID                string `json:"uid"`
-	Controller         bool   `json:"controller"`
-	BlockOwnerDeletion bool   `json:"blockOwnerDeletion"`
-}
+// SchemeGroupVersion identifies the kiba.dev/v1alpha1 API group version.
+var SchemeGroupVersion = schema.GroupVersion{Group: Group, Version: Version}
 
-type ObjectMeta struct {
-	Name            string            `json:"name"`
-	Namespace       string            `json:"namespace,omitempty"`
-	UID             string            `json:"uid,omitempty"`
-	Generation      int64             `json:"generation,omitempty"`
-	ResourceVersion string            `json:"resourceVersion,omitempty"`
-	Labels          map[string]string `json:"labels,omitempty"`
-	OwnerReferences []OwnerReference  `json:"ownerReferences,omitempty"`
+// AddToScheme registers KibaCluster and KibaClusterList with a runtime.Scheme.
+func AddToScheme(s *runtime.Scheme) error {
+	s.AddKnownTypes(SchemeGroupVersion, &KibaCluster{}, &KibaClusterList{})
+	metav1.AddToGroupVersion(s, SchemeGroupVersion)
+	return nil
 }
 
 type EngineSpec struct {
@@ -41,12 +38,21 @@ type EngineSpec struct {
 	MemoryLimit      string `json:"memoryLimit,omitempty"`
 }
 
+func (in *EngineSpec) DeepCopyInto(out *EngineSpec) {
+	*out = *in
+	if in.CompactThreshold != nil {
+		v := *in.CompactThreshold
+		out.CompactThreshold = &v
+	}
+}
+
 type GatewaySpec struct {
 	Image           string `json:"image,omitempty"`
 	ImagePullPolicy string `json:"imagePullPolicy,omitempty"`
 	Replicas        int32  `json:"replicas,omitempty"`
 	ServiceType     string `json:"serviceType,omitempty"`
 	Port            int32  `json:"port,omitempty"`
+	GRPCPort        int32  `json:"grpcPort,omitempty"`
 }
 
 type KibaClusterSpec struct {
@@ -55,6 +61,16 @@ type KibaClusterSpec struct {
 	AutoRebalance     *bool       `json:"autoRebalance,omitempty"`
 	Engine            EngineSpec  `json:"engine,omitempty"`
 	Gateway           GatewaySpec `json:"gateway,omitempty"`
+}
+
+func (in *KibaClusterSpec) DeepCopyInto(out *KibaClusterSpec) {
+	*out = *in
+	if in.AutoRebalance != nil {
+		v := *in.AutoRebalance
+		out.AutoRebalance = &v
+	}
+	in.Engine.DeepCopyInto(&out.Engine)
+	out.Gateway = in.Gateway
 }
 
 type KibaClusterStatus struct {
@@ -72,12 +88,44 @@ type KibaClusterStatus struct {
 	Message                     string   `json:"message,omitempty"`
 }
 
+func (in *KibaClusterStatus) DeepCopyInto(out *KibaClusterStatus) {
+	*out = *in
+	if in.ShardEndpoints != nil {
+		out.ShardEndpoints = make([]string, len(in.ShardEndpoints))
+		copy(out.ShardEndpoints, in.ShardEndpoints)
+	}
+}
+
 type KibaCluster struct {
-	APIVersion string            `json:"apiVersion"`
-	Kind       string            `json:"kind"`
-	Metadata   ObjectMeta        `json:"metadata"`
-	Spec       KibaClusterSpec   `json:"spec"`
-	Status     KibaClusterStatus `json:"status,omitempty"`
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   KibaClusterSpec   `json:"spec"`
+	Status KibaClusterStatus `json:"status,omitempty"`
+}
+
+func (in *KibaCluster) DeepCopyInto(out *KibaCluster) {
+	*out = *in
+	out.TypeMeta = in.TypeMeta
+	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
+	in.Spec.DeepCopyInto(&out.Spec)
+	in.Status.DeepCopyInto(&out.Status)
+}
+
+func (in *KibaCluster) DeepCopy() *KibaCluster {
+	if in == nil {
+		return nil
+	}
+	out := new(KibaCluster)
+	in.DeepCopyInto(out)
+	return out
+}
+
+func (in *KibaCluster) DeepCopyObject() runtime.Object {
+	if c := in.DeepCopy(); c != nil {
+		return c
+	}
+	return nil
 }
 
 // AutoRebalanceEnabled returns true unless spec.autoRebalance is explicitly set to false.
@@ -89,13 +137,41 @@ func (c *KibaCluster) AutoRebalanceEnabled() bool {
 }
 
 type KibaClusterList struct {
-	APIVersion string        `json:"apiVersion"`
-	Kind       string        `json:"kind"`
-	Items      []KibaCluster `json:"items"`
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []KibaCluster `json:"items"`
+}
+
+func (in *KibaClusterList) DeepCopyInto(out *KibaClusterList) {
+	*out = *in
+	out.TypeMeta = in.TypeMeta
+	in.ListMeta.DeepCopyInto(&out.ListMeta)
+	if in.Items != nil {
+		out.Items = make([]KibaCluster, len(in.Items))
+		for i := range in.Items {
+			in.Items[i].DeepCopyInto(&out.Items[i])
+		}
+	}
+}
+
+func (in *KibaClusterList) DeepCopy() *KibaClusterList {
+	if in == nil {
+		return nil
+	}
+	out := new(KibaClusterList)
+	in.DeepCopyInto(out)
+	return out
+}
+
+func (in *KibaClusterList) DeepCopyObject() runtime.Object {
+	if c := in.DeepCopy(); c != nil {
+		return c
+	}
+	return nil
 }
 
 func (c *KibaCluster) WithDefaults() KibaCluster {
-	out := *c
+	out := *c.DeepCopy()
 	if out.Spec.Shards < 1 {
 		out.Spec.Shards = 1
 	}
@@ -148,8 +224,11 @@ func (c *KibaCluster) WithDefaults() KibaCluster {
 	if out.Spec.Gateway.Port <= 0 {
 		out.Spec.Gateway.Port = 8080
 	}
-	if out.Metadata.Namespace == "" {
-		out.Metadata.Namespace = "default"
+	if out.Spec.Gateway.GRPCPort <= 0 {
+		out.Spec.Gateway.GRPCPort = 4317
+	}
+	if out.Namespace == "" {
+		out.Namespace = "default"
 	}
 	return out
 }

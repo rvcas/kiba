@@ -10,13 +10,22 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
 	"github.com/rvcas/kiba/deploy/operator/internal/api"
-	"github.com/rvcas/kiba/deploy/operator/internal/k8s"
 )
 
-const (
-	shardPort = 9100
-)
+const shardPort int32 = 9100
 
 // RebalanceReport mirrors kiba-gateway's POST /v1/admin/rebalance JSON response.
 type RebalanceReport struct {
@@ -111,20 +120,6 @@ func ShardEndpoints(clusterName, namespace string, shards int32) []string {
 	return out
 }
 
-func ownerRefs(c api.KibaCluster) []api.OwnerReference {
-	if c.Metadata.UID == "" {
-		return nil
-	}
-	return []api.OwnerReference{{
-		APIVersion:         api.APIVersion,
-		Kind:               api.Kind,
-		Name:               c.Metadata.Name,
-		UID:                c.Metadata.UID,
-		Controller:         true,
-		BlockOwnerDeletion: true,
-	}}
-}
-
 func commonLabels(clusterName, component string) map[string]string {
 	return map[string]string{
 		"app.kubernetes.io/name":       "kiba",
@@ -134,13 +129,44 @@ func commonLabels(clusterName, component string) map[string]string {
 	}
 }
 
-// ReconcileCluster ensures all Kubernetes resources for a KibaCluster exist and match spec,
-// then updates KibaCluster.status with live readiness and shard DNS topology.
-func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaCluster) (api.KibaClusterStatus, error) {
+func boolPtr(v bool) *bool    { return &v }
+func int64Ptr(v int64) *int64 { return &v }
+func int32Ptr(v int32) *int32 { return &v }
+
+// KibaClusterReconciler reconciles KibaCluster custom resources using controller-runtime.
+type KibaClusterReconciler struct {
+	client.Client
+	Scheme         *runtime.Scheme
+	ResyncInterval time.Duration
+}
+
+// SetupWithManager registers event-driven watches for KibaCluster and owned workloads.
+func (r *KibaClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&api.KibaCluster{}).
+		Owns(&appsv1.StatefulSet{}).
+		Owns(&appsv1.Deployment{}).
+		Owns(&corev1.Service{}).
+		Complete(r)
+}
+
+// Reconcile ensures headless Service, shard StatefulSet, gateway Deployment & Service match
+// the KibaCluster spec, performs autonomous scale-out rebalance / scale-down drain / RF rebalance,
+// and updates KibaCluster.status.
+func (r *KibaClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	var raw api.KibaCluster
+	if err := r.Get(ctx, req.NamespacedName, &raw); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
 	c := raw.WithDefaults()
-	ns := c.Metadata.Namespace
-	name := c.Metadata.Name
-	refs := ownerRefs(c)
+	ns := c.Namespace
+	name := c.Name
 
 	headlessName := name + "-shards"
 	stsName := name + "-shard"
@@ -154,60 +180,28 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 
 	// 1. Reconcile Headless Service for stable shard pod DNS.
 	shardLabels := commonLabels(name, "shard")
-	headlessSvc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Service",
-		"metadata": map[string]any{
-			"name":            headlessName,
-			"namespace":       ns,
-			"labels":          shardLabels,
-			"ownerReferences": refs,
-		},
-		"spec": map[string]any{
-			"clusterIP":                "None",
-			"publishNotReadyAddresses": true,
-			"selector":                 shardLabels,
-			"ports": []map[string]any{{
-				"name":       "kiba-wire",
-				"port":       shardPort,
-				"targetPort": shardPort,
-			}},
-		},
-	}
-	headlessSvcPatch := map[string]any{
-		"metadata": map[string]any{
-			"labels":          shardLabels,
-			"ownerReferences": refs,
-		},
-		"spec": map[string]any{
-			"publishNotReadyAddresses": true,
-			"selector":                 shardLabels,
-			"ports": []map[string]any{{
-				"name":       "kiba-wire",
-				"port":       shardPort,
-				"targetPort": shardPort,
-			}},
-		},
-	}
-	if err := client.ApplyResourceWithPatch(ctx, fmt.Sprintf("/api/v1/namespaces/%s/services", ns), headlessName, headlessSvc, headlessSvcPatch); err != nil {
-		return api.KibaClusterStatus{}, fmt.Errorf("reconcile headless service: %w", err)
+	headlessSvc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: headlessName, Namespace: ns}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, headlessSvc, func() error {
+		headlessSvc.Labels = shardLabels
+		if err := controllerutil.SetControllerReference(&raw, headlessSvc, r.Scheme); err != nil {
+			return err
+		}
+		if headlessSvc.CreationTimestamp.IsZero() && headlessSvc.Spec.ClusterIP == "" {
+			headlessSvc.Spec.ClusterIP = corev1.ClusterIPNone
+		}
+		headlessSvc.Spec.PublishNotReadyAddresses = true
+		headlessSvc.Spec.Selector = shardLabels
+		headlessSvc.Spec.Ports = []corev1.ServicePort{{
+			Name:       "kiba-wire",
+			Port:       shardPort,
+			TargetPort: intstr.FromInt32(shardPort),
+		}}
+		return nil
+	}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("reconcile headless service: %w", err)
 	}
 
-	// 2. Reconcile Odin Shard StatefulSet with persistent storage and TCP health probes.
-	pvcSpec := map[string]any{
-		"accessModes": []string{"ReadWriteOnce"},
-		"resources": map[string]any{
-			"requests": map[string]any{
-				"storage": c.Spec.Engine.StorageSize,
-			},
-		},
-	}
-	if c.Spec.Engine.StorageClassName != "" {
-		pvcSpec["storageClassName"] = c.Spec.Engine.StorageClassName
-	}
-
-	nonRoot := true
-	uid := int64(65532)
+	// 2. Reconcile Odin Shard StatefulSet (never mutate immutable StatefulSet fields on existing objects).
 	engineArgs := []string{
 		"--addr", fmt.Sprintf("0.0.0.0:%d", shardPort),
 		"--dir", "/var/lib/kiba",
@@ -219,216 +213,218 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 		engineArgs = append(engineArgs, "--retention", c.Spec.Engine.Retention)
 	}
 
-	stsTemplate := map[string]any{
-		"metadata": map[string]any{"labels": shardLabels},
-		"spec": map[string]any{
-			"terminationGracePeriodSeconds": int64(30),
-			"securityContext": map[string]any{
-				"runAsNonRoot": nonRoot,
-				"runAsUser":    uid,
-				"fsGroup":      uid,
+	storageQty := resource.MustParse(c.Spec.Engine.StorageSize)
+	cpuReq := resource.MustParse(c.Spec.Engine.CPURequest)
+	memReq := resource.MustParse(c.Spec.Engine.MemoryRequest)
+	memLim := resource.MustParse(c.Spec.Engine.MemoryLimit)
+
+	stsTemplate := corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Labels: shardLabels},
+		Spec: corev1.PodSpec{
+			TerminationGracePeriodSeconds: int64Ptr(30),
+			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot: boolPtr(true),
+				RunAsUser:    int64Ptr(65532),
+				FSGroup:      int64Ptr(65532),
 			},
-			"topologySpreadConstraints": []map[string]any{{
-				"maxSkew":           1,
-				"topologyKey":       "kubernetes.io/hostname",
-				"whenUnsatisfiable": "ScheduleAnyway",
-				"labelSelector":     map[string]any{"matchLabels": shardLabels},
+			TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+				MaxSkew:           1,
+				TopologyKey:       "kubernetes.io/hostname",
+				WhenUnsatisfiable: corev1.ScheduleAnyway,
+				LabelSelector:     &metav1.LabelSelector{MatchLabels: shardLabels},
 			}},
-			"containers": []map[string]any{{
-				"name":            "kiba-engine",
-				"image":           c.Spec.Engine.Image,
-				"imagePullPolicy": c.Spec.Engine.ImagePullPolicy,
-				"args":            engineArgs,
-				"ports": []map[string]any{{
-					"name":          "kiba-wire",
-					"containerPort": shardPort,
+			Containers: []corev1.Container{{
+				Name:            "kiba-engine",
+				Image:           c.Spec.Engine.Image,
+				ImagePullPolicy: corev1.PullPolicy(c.Spec.Engine.ImagePullPolicy),
+				Args:            engineArgs,
+				Ports: []corev1.ContainerPort{{
+					Name:          "kiba-wire",
+					ContainerPort: shardPort,
 				}},
-				"volumeMounts": []map[string]any{{
-					"name":      "data",
-					"mountPath": "/var/lib/kiba",
+				VolumeMounts: []corev1.VolumeMount{{
+					Name:      "data",
+					MountPath: "/var/lib/kiba",
 				}},
-				"readinessProbe": map[string]any{
-					"tcpSocket":           map[string]any{"port": shardPort},
-					"initialDelaySeconds": 2,
-					"periodSeconds":       5,
-				},
-				"livenessProbe": map[string]any{
-					"tcpSocket":           map[string]any{"port": shardPort},
-					"initialDelaySeconds": 5,
-					"periodSeconds":       15,
-				},
-				"resources": map[string]any{
-					"requests": map[string]any{
-						"cpu":    c.Spec.Engine.CPURequest,
-						"memory": c.Spec.Engine.MemoryRequest,
+				ReadinessProbe: &corev1.Probe{
+					ProbeHandler: corev1.ProbeHandler{
+						TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(shardPort)},
 					},
-					"limits": map[string]any{
-						"memory": c.Spec.Engine.MemoryLimit,
+					InitialDelaySeconds: 2,
+					PeriodSeconds:       5,
+				},
+				LivenessProbe: &corev1.Probe{
+					ProbeHandler: corev1.ProbeHandler{
+						TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(shardPort)},
+					},
+					InitialDelaySeconds: 5,
+					PeriodSeconds:       15,
+				},
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    cpuReq,
+						corev1.ResourceMemory: memReq,
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: memLim,
 					},
 				},
 			}},
 		},
 	}
 
-	sts := map[string]any{
-		"apiVersion": "apps/v1",
-		"kind":       "StatefulSet",
-		"metadata": map[string]any{
-			"name":            stsName,
-			"namespace":       ns,
-			"labels":          shardLabels,
-			"ownerReferences": refs,
-		},
-		"spec": map[string]any{
-			"serviceName":         headlessName,
-			"replicas":            effectiveShards,
-			"podManagementPolicy": "Parallel",
-			"selector":            map[string]any{"matchLabels": shardLabels},
-			"template":            stsTemplate,
-			"volumeClaimTemplates": []map[string]any{{
-				"metadata": map[string]any{"name": "data"},
-				"spec":     pvcSpec,
-			}},
-		},
-	}
-	stsPatch := map[string]any{
-		"metadata": map[string]any{
-			"labels":          shardLabels,
-			"ownerReferences": refs,
-		},
-		"spec": map[string]any{
-			"replicas": effectiveShards,
-			"template": stsTemplate,
-		},
-	}
-	if err := client.ApplyResourceWithPatch(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", ns), stsName, sts, stsPatch); err != nil {
-		return api.KibaClusterStatus{}, fmt.Errorf("reconcile shard statefulset: %w", err)
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: stsName, Namespace: ns}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sts, func() error {
+		sts.Labels = shardLabels
+		if err := controllerutil.SetControllerReference(&raw, sts, r.Scheme); err != nil {
+			return err
+		}
+		// Only set immutable StatefulSet fields on initial creation.
+		if sts.CreationTimestamp.IsZero() && sts.Spec.Selector == nil {
+			sts.Spec.ServiceName = headlessName
+			sts.Spec.PodManagementPolicy = appsv1.ParallelPodManagement
+			sts.Spec.Selector = &metav1.LabelSelector{MatchLabels: shardLabels}
+			pvc := corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "data"},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceStorage: storageQty,
+						},
+					},
+				},
+			}
+			if c.Spec.Engine.StorageClassName != "" {
+				sc := c.Spec.Engine.StorageClassName
+				pvc.Spec.StorageClassName = &sc
+			}
+			sts.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{pvc}
+		}
+		sts.Spec.Replicas = int32Ptr(effectiveShards)
+		sts.Spec.Template = stsTemplate
+		return nil
+	}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("reconcile shard statefulset: %w", err)
 	}
 
-	// 3. Reconcile Stateless Go Gateway Deployment wired to all shard DNS endpoints.
+	// 3. Reconcile Stateless Go Gateway Deployment exposing HTTP and OTLP/gRPC.
 	gwLabels := commonLabels(name, "gateway")
 	gwAnnotations := map[string]string{
 		"prometheus.io/scrape": "true",
 		"prometheus.io/port":   fmt.Sprintf("%d", c.Spec.Gateway.Port),
 		"prometheus.io/path":   "/metrics",
 	}
-	gwTemplate := map[string]any{
-		"metadata": map[string]any{
-			"labels":      gwLabels,
-			"annotations": gwAnnotations,
+	gwTemplate := corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels:      gwLabels,
+			Annotations: gwAnnotations,
 		},
-		"spec": map[string]any{
-			"securityContext": map[string]any{
-				"runAsNonRoot": nonRoot,
-				"runAsUser":    uid,
+		Spec: corev1.PodSpec{
+			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot: boolPtr(true),
+				RunAsUser:    int64Ptr(65532),
 			},
-			"containers": []map[string]any{{
-				"name":            "kiba-gateway",
-				"image":           c.Spec.Gateway.Image,
-				"imagePullPolicy": c.Spec.Gateway.ImagePullPolicy,
-				"args": []string{
+			Containers: []corev1.Container{{
+				Name:            "kiba-gateway",
+				Image:           c.Spec.Gateway.Image,
+				ImagePullPolicy: corev1.PullPolicy(c.Spec.Gateway.ImagePullPolicy),
+				Args: []string{
 					"-addr", fmt.Sprintf(":%d", c.Spec.Gateway.Port),
+					"-grpc-addr", fmt.Sprintf(":%d", c.Spec.Gateway.GRPCPort),
 					"-shards", strings.Join(endpoints, ","),
 					"-rf", fmt.Sprintf("%d", c.Spec.ReplicationFactor),
 				},
-				"ports": []map[string]any{{
-					"name":          "http",
-					"containerPort": c.Spec.Gateway.Port,
-				}},
-				"readinessProbe": map[string]any{
-					"httpGet":             map[string]any{"path": "/healthz", "port": c.Spec.Gateway.Port},
-					"initialDelaySeconds": 2,
-					"periodSeconds":       5,
-					"timeoutSeconds":      3,
+				Ports: []corev1.ContainerPort{
+					{Name: "http", ContainerPort: c.Spec.Gateway.Port},
+					{Name: "otlp-grpc", ContainerPort: c.Spec.Gateway.GRPCPort},
 				},
-				"livenessProbe": map[string]any{
-					"httpGet":             map[string]any{"path": "/livez", "port": c.Spec.Gateway.Port},
-					"initialDelaySeconds": 5,
-					"periodSeconds":       15,
+				ReadinessProbe: &corev1.Probe{
+					ProbeHandler: corev1.ProbeHandler{
+						HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(c.Spec.Gateway.Port)},
+					},
+					InitialDelaySeconds: 2,
+					PeriodSeconds:       5,
+					TimeoutSeconds:      3,
+				},
+				LivenessProbe: &corev1.Probe{
+					ProbeHandler: corev1.ProbeHandler{
+						HTTPGet: &corev1.HTTPGetAction{Path: "/livez", Port: intstr.FromInt32(c.Spec.Gateway.Port)},
+					},
+					InitialDelaySeconds: 5,
+					PeriodSeconds:       15,
 				},
 			}},
 		},
-	}
-	gwDeploy := map[string]any{
-		"apiVersion": "apps/v1",
-		"kind":       "Deployment",
-		"metadata": map[string]any{
-			"name":            gwName,
-			"namespace":       ns,
-			"labels":          gwLabels,
-			"ownerReferences": refs,
-		},
-		"spec": map[string]any{
-			"replicas": c.Spec.Gateway.Replicas,
-			"selector": map[string]any{"matchLabels": gwLabels},
-			"template": gwTemplate,
-		},
-	}
-	gwDeployPatch := map[string]any{
-		"metadata": map[string]any{
-			"labels":          gwLabels,
-			"ownerReferences": refs,
-		},
-		"spec": map[string]any{
-			"replicas": c.Spec.Gateway.Replicas,
-			"template": gwTemplate,
-		},
-	}
-	if err := client.ApplyResourceWithPatch(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", ns), gwName, gwDeploy, gwDeployPatch); err != nil {
-		return api.KibaClusterStatus{}, fmt.Errorf("reconcile gateway deployment: %w", err)
 	}
 
-	// 4. Reconcile Gateway Service.
-	gwSvc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Service",
-		"metadata": map[string]any{
-			"name":            gwName,
-			"namespace":       ns,
-			"labels":          gwLabels,
-			"ownerReferences": refs,
-		},
-		"spec": map[string]any{
-			"type":     c.Spec.Gateway.ServiceType,
-			"selector": gwLabels,
-			"ports": []map[string]any{{
-				"name":       "http",
-				"port":       c.Spec.Gateway.Port,
-				"targetPort": c.Spec.Gateway.Port,
-			}},
-		},
+	gwDeploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: ns}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, gwDeploy, func() error {
+		gwDeploy.Labels = gwLabels
+		if err := controllerutil.SetControllerReference(&raw, gwDeploy, r.Scheme); err != nil {
+			return err
+		}
+		if gwDeploy.CreationTimestamp.IsZero() && gwDeploy.Spec.Selector == nil {
+			gwDeploy.Spec.Selector = &metav1.LabelSelector{MatchLabels: gwLabels}
+		}
+		gwDeploy.Spec.Replicas = int32Ptr(c.Spec.Gateway.Replicas)
+		gwDeploy.Spec.Template = gwTemplate
+		return nil
+	}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("reconcile gateway deployment: %w", err)
 	}
-	if err := client.ApplyResource(ctx, fmt.Sprintf("/api/v1/namespaces/%s/services", ns), gwName, gwSvc); err != nil {
-		return api.KibaClusterStatus{}, fmt.Errorf("reconcile gateway service: %w", err)
+
+	// 4. Reconcile Gateway Service exposing HTTP and OTLP/gRPC.
+	gwSvc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: ns}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, gwSvc, func() error {
+		gwSvc.Labels = gwLabels
+		if err := controllerutil.SetControllerReference(&raw, gwSvc, r.Scheme); err != nil {
+			return err
+		}
+		gwSvc.Spec.Type = corev1.ServiceType(c.Spec.Gateway.ServiceType)
+		gwSvc.Spec.Selector = gwLabels
+		gwSvc.Spec.Ports = []corev1.ServicePort{
+			{
+				Name:       "http",
+				Port:       c.Spec.Gateway.Port,
+				TargetPort: intstr.FromInt32(c.Spec.Gateway.Port),
+			},
+			{
+				Name:       "otlp-grpc",
+				Port:       c.Spec.Gateway.GRPCPort,
+				TargetPort: intstr.FromInt32(c.Spec.Gateway.GRPCPort),
+			},
+		}
+		return nil
+	}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("reconcile gateway service: %w", err)
 	}
 
 	// 5. Inspect live workload convergence, run autonomous drain/rebalancing on shard or RF transitions, and patch status.
-	stsStatus, err := client.GetWorkloadStatus(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets/%s", ns, stsName))
-	if err != nil {
-		return api.KibaClusterStatus{}, fmt.Errorf("read shard statefulset readiness: %w", err)
+	var liveSts appsv1.StatefulSet
+	if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: stsName}, &liveSts); err != nil {
+		return ctrl.Result{}, fmt.Errorf("read shard statefulset readiness: %w", err)
 	}
-	gwStatus, err := client.GetWorkloadStatus(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", ns, gwName))
-	if err != nil {
-		return api.KibaClusterStatus{}, fmt.Errorf("read gateway deployment readiness: %w", err)
-	}
-
-	converged := func(st k8s.WorkloadStatus, desired int32) bool {
-		if st.ReadyReplicas < desired {
-			return false
-		}
-		if st.Generation == 0 {
-			return true
-		}
-		return st.ObservedGeneration >= st.Generation &&
-			st.UpdatedReplicas == desired &&
-			st.Replicas == desired &&
-			st.AvailableReplicas >= desired
+	var liveGw appsv1.Deployment
+	if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: gwName}, &liveGw); err != nil {
+		return ctrl.Result{}, fmt.Errorf("read gateway deployment readiness: %w", err)
 	}
 
-	readyShards := stsStatus.ReadyReplicas
-	readyGateways := gwStatus.ReadyReplicas
-	stsConverged := converged(stsStatus, effectiveShards)
-	gwConverged := converged(gwStatus, c.Spec.Gateway.Replicas)
+	stsConverged := workloadConverged(
+		liveSts.Generation, liveSts.Status.ObservedGeneration,
+		liveSts.Status.Replicas, liveSts.Status.UpdatedReplicas,
+		liveSts.Status.ReadyReplicas, liveSts.Status.AvailableReplicas,
+		effectiveShards,
+	)
+	gwConverged := workloadConverged(
+		liveGw.Generation, liveGw.Status.ObservedGeneration,
+		liveGw.Status.Replicas, liveGw.Status.UpdatedReplicas,
+		liveGw.Status.ReadyReplicas, liveGw.Status.AvailableReplicas,
+		c.Spec.Gateway.Replicas,
+	)
+
+	readyShards := liveSts.Status.ReadyReplicas
+	readyGateways := liveGw.Status.ReadyReplicas
 
 	phase := "Pending"
 	msg := fmt.Sprintf("waiting for %d/%d shards and %d/%d gateways", readyShards, effectiveShards, readyGateways, c.Spec.Gateway.Replicas)
@@ -447,11 +443,11 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 	}
 	lastRebalanceTime := raw.Status.LastRebalanceTime
 	lastRebalanceSummary := raw.Status.LastRebalanceSummary
+	drainCompleted := false
 
 	if phase == "Ready" {
 		gwURL := fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", gwName, ns, c.Spec.Gateway.Port)
 		if rebalancedShards == 0 {
-			// Initial cluster convergence: mark current shard count and RF as baseline without migrating.
 			rebalancedShards = c.Spec.Shards
 			rebalancedRF = desiredRF
 		} else if draining {
@@ -468,6 +464,7 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 				lastRebalanceSummary = fmt.Sprintf("drained %d -> %d shards rows_copied=%d rows_pruned=%d", effectiveShards, c.Spec.Shards, drep.RowsCopied, drep.RowsPruned)
 				phase = "Draining"
 				msg = lastRebalanceSummary
+				drainCompleted = true
 			}
 		} else if rebalancedRF == 0 && rebalancedShards == c.Spec.Shards {
 			rebalancedRF = desiredRF
@@ -494,9 +491,10 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 		}
 	}
 
-	status := api.KibaClusterStatus{
+	before := raw.DeepCopy()
+	raw.Status = api.KibaClusterStatus{
 		Phase:                       phase,
-		ObservedGeneration:          c.Metadata.Generation,
+		ObservedGeneration:          c.Generation,
 		DesiredShards:               c.Spec.Shards,
 		ReadyShards:                 readyShards,
 		DesiredGateways:             c.Spec.Gateway.Replicas,
@@ -508,9 +506,40 @@ func ReconcileCluster(ctx context.Context, client *k8s.Client, raw api.KibaClust
 		ShardEndpoints:              endpoints,
 		Message:                     msg,
 	}
-
-	if err := client.PatchKibaClusterStatus(ctx, ns, name, status); err != nil {
-		return status, fmt.Errorf("patch kibacluster status: %w", err)
+	if err := r.Status().Patch(ctx, &raw, client.MergeFrom(before)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("patch kibacluster status: %w", err)
 	}
-	return status, nil
+
+	logger.Info("reconciled KibaCluster",
+		"phase", phase,
+		"shards", fmt.Sprintf("%d/%d", readyShards, c.Spec.Shards),
+		"gateways", fmt.Sprintf("%d/%d", readyGateways, c.Spec.Gateway.Replicas),
+		"rebalancedShards", rebalancedShards,
+		"message", msg,
+	)
+
+	if drainCompleted {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+	if phase != "Ready" {
+		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
+	}
+	requeue := r.ResyncInterval
+	if requeue <= 0 {
+		requeue = 30 * time.Second
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+func workloadConverged(gen, observedGen int64, replicas, updated, ready, available, desired int32) bool {
+	if ready < desired {
+		return false
+	}
+	if gen == 0 {
+		return true
+	}
+	return observedGen >= gen &&
+		updated == desired &&
+		replicas == desired &&
+		available >= desired
 }

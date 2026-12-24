@@ -29,9 +29,10 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.gateway
-    command: ["-addr", ":8080", "-shards", "shard-0:9100,shard-1:9100,shard-2:9100"]
+    command: ["-addr", ":8080", "-grpc-addr", ":4317", "-shards", "shard-0:9100,shard-1:9100,shard-2:9100"]
     ports:
       - "8080:8080"
+      - "4317:4317"
     depends_on:
       - shard-0
       - shard-1

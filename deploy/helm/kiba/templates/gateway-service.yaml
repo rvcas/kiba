@@ -16,4 +16,7 @@ spec:
     - name: http
       port: {{ .Values.gateway.service.port }}
       targetPort: http
+    - name: otlp-grpc
+      port: {{ .Values.gateway.service.grpcPort | default 4317 }}
+      targetPort: otlp-grpc
 {{- end }}

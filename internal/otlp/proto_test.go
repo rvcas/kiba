@@ -1,95 +1,84 @@
 package otlp
 
 import (
-	"encoding/binary"
 	"encoding/hex"
-	"math"
 	"testing"
+
+	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/rvcas/kiba/internal/wire"
 )
 
-// Tiny Proto3 wire encoder helpers used solely by tests (zero external deps).
-func pbAppendTag(dst []byte, field uint32, wt uint8) []byte {
-	return binary.AppendUvarint(dst, uint64(field)<<3|uint64(wt))
+func kvStr(k, v string) *commonpb.KeyValue {
+	return &commonpb.KeyValue{Key: k, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: v}}}
 }
 
-func pbVarint(field uint32, v uint64) []byte {
-	b := pbAppendTag(nil, field, wtVarint)
-	return binary.AppendUvarint(b, v)
+func kvInt(k string, v int64) *commonpb.KeyValue {
+	return &commonpb.KeyValue{Key: k, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: v}}}
 }
 
-func pbFixed64(field uint32, v uint64) []byte {
-	b := pbAppendTag(nil, field, wtFixed64)
-	return binary.LittleEndian.AppendUint64(b, v)
+func kvBool(k string, v bool) *commonpb.KeyValue {
+	return &commonpb.KeyValue{Key: k, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_BoolValue{BoolValue: v}}}
 }
 
-func pbDouble(field uint32, v float64) []byte {
-	return pbFixed64(field, math.Float64bits(v))
-}
-
-func pbBytes(field uint32, data []byte) []byte {
-	b := pbAppendTag(nil, field, wtBytes)
-	b = binary.AppendUvarint(b, uint64(len(data)))
-	return append(b, data...)
-}
-
-func pbString(field uint32, s string) []byte {
-	return pbBytes(field, []byte(s))
-}
-
-func pbConcat(parts ...[]byte) []byte {
-	var out []byte
-	for _, p := range parts {
-		out = append(out, p...)
-	}
-	return out
-}
-
-func pbKVStr(k, v string) []byte {
-	av := pbString(1, v)
-	return pbConcat(pbString(1, k), pbBytes(2, av))
-}
-
-func pbKVInt(k string, v int64) []byte {
-	av := pbVarint(3, uint64(v))
-	return pbConcat(pbString(1, k), pbBytes(2, av))
-}
-
-func pbKVBool(k string, v bool) []byte {
-	var bv uint64
-	if v {
-		bv = 1
-	}
-	av := pbVarint(2, bv)
-	return pbConcat(pbString(1, k), pbBytes(2, av))
-}
+func f64Ptr(v float64) *float64 { return &v }
 
 func TestDecodeLogsProto(t *testing.T) {
 	traceRaw := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	spanRaw := []byte{0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8}
 
-	logRec := pbConcat(
-		pbFixed64(1, 1735000010000000000),              // time_unix_nano
-		pbVarint(2, 17),                                // severity_number = ERROR
-		pbString(3, "ERROR"),                           // severity_text
-		pbBytes(5, pbString(1, "deadlock-proto-9")),    // body = AnyValue.string_value
-		pbBytes(6, pbKVInt("http.status", 502)),        // attributes
-		pbBytes(6, pbKVBool("retriable", true)),        // attributes
-		pbBytes(9, traceRaw),                           // trace_id
-		pbBytes(10, spanRaw),                           // span_id
-	)
-	scopeLogs := pbConcat(
-		pbBytes(1, pbString(1, "otel.logger")),
-		pbBytes(2, logRec),
-	)
-	res := pbConcat(
-		pbBytes(1, pbKVStr("service.name", "checkout")),
-		pbBytes(1, pbKVStr("region", "us-west-2")),
-	)
-	req := pbBytes(1, pbConcat(pbBytes(1, res), pbBytes(2, scopeLogs)))
+	req := &collogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{{
+			Resource: &resourcepb.Resource{
+				Attributes: []*commonpb.KeyValue{
+					kvStr("service.name", "checkout"),
+					kvStr("region", "us-west-2"),
+				},
+			},
+			ScopeLogs: []*logspb.ScopeLogs{{
+				Scope: &commonpb.InstrumentationScope{
+					Name:       "otel.logger",
+					Version:    "1.4.0",
+					Attributes: []*commonpb.KeyValue{kvStr("scope.team", "payments")},
+				},
+				LogRecords: []*logspb.LogRecord{{
+					TimeUnixNano:   1735000010000000000,
+					SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_ERROR,
+					SeverityText:   "ERROR",
+					Body:           &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "deadlock-proto-9"}},
+					Attributes: []*commonpb.KeyValue{
+						kvInt("http.status", 502),
+						kvBool("retriable", true),
+						{
+							Key: "tags",
+							Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_ArrayValue{
+								ArrayValue: &commonpb.ArrayValue{Values: []*commonpb.AnyValue{
+									{Value: &commonpb.AnyValue_StringValue{StringValue: "alpha"}},
+									{Value: &commonpb.AnyValue_IntValue{IntValue: 7}},
+								}},
+							}},
+						},
+					},
+					TraceId: traceRaw,
+					SpanId:  spanRaw,
+				}},
+			}},
+		}},
+	}
 
-	events, err := DecodeLogsProto(req)
+	raw, err := proto.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal logs proto: %v", err)
+	}
+	events, err := DecodeLogsProto(raw)
 	if err != nil {
 		t.Fatalf("DecodeLogsProto failed: %v", err)
 	}
@@ -109,6 +98,12 @@ func TestDecodeLogsProto(t *testing.T) {
 	if ev.Attrs["service"] != "checkout" || ev.Attrs["body"] != "deadlock-proto-9" || ev.Attrs["http.status"] != int64(502) || ev.Attrs["retriable"] != true {
 		t.Fatalf("unexpected attrs: %+v", ev.Attrs)
 	}
+	if ev.Attrs["scope.version"] != "1.4.0" || ev.Attrs["scope.team"] != "payments" {
+		t.Fatalf("missing scope attrs: %+v", ev.Attrs)
+	}
+	if ev.Attrs["tags"] != `["alpha",7]` {
+		t.Fatalf("unexpected nested array value: %v", ev.Attrs["tags"])
+	}
 }
 
 func TestDecodeTracesProto(t *testing.T) {
@@ -116,23 +111,43 @@ func TestDecodeTracesProto(t *testing.T) {
 	spanRaw := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
 	parentRaw := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
 
-	statusMsg := pbConcat(pbString(2, "db pool exhausted"), pbVarint(3, 2))
-	span := pbConcat(
-		pbBytes(1, traceRaw),
-		pbBytes(2, spanRaw),
-		pbBytes(4, parentRaw),
-		pbString(5, "POST /pay"),
-		pbVarint(6, 2), // SERVER
-		pbFixed64(7, 1735000020000000000),
-		pbFixed64(8, 1735000020450000000),
-		pbBytes(9, pbKVInt("http.status", 503)),
-		pbBytes(15, statusMsg),
-	)
-	scopeSpans := pbConcat(pbBytes(1, pbString(1, "otel-http")), pbBytes(2, span))
-	res := pbBytes(1, pbKVStr("service.name", "payments"))
-	req := pbBytes(1, pbConcat(pbBytes(1, res), pbBytes(2, scopeSpans)))
+	req := &coltracepb.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{{
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kvStr("service.name", "payments")}},
+			ScopeSpans: []*tracepb.ScopeSpans{{
+				Scope: &commonpb.InstrumentationScope{Name: "otel-http", Version: "2.0.0"},
+				Spans: []*tracepb.Span{{
+					TraceId:           traceRaw,
+					SpanId:            spanRaw,
+					ParentSpanId:      parentRaw,
+					Name:              "POST /pay",
+					Kind:              tracepb.Span_SPAN_KIND_SERVER,
+					StartTimeUnixNano: 1735000020000000000,
+					EndTimeUnixNano:   1735000020450000000,
+					Attributes:        []*commonpb.KeyValue{kvInt("http.status", 503)},
+					Events: []*tracepb.Span_Event{{
+						TimeUnixNano: 1735000020100000000,
+						Name:         "exception",
+						Attributes:   []*commonpb.KeyValue{kvStr("exception.type", "PoolExhausted")},
+					}},
+					Links: []*tracepb.Span_Link{{
+						TraceId: traceRaw,
+						SpanId:  parentRaw,
+					}},
+					Status: &tracepb.Status{
+						Code:    tracepb.Status_STATUS_CODE_ERROR,
+						Message: "db pool exhausted",
+					},
+				}},
+			}},
+		}},
+	}
 
-	events, err := DecodeTracesProto(req)
+	raw, err := proto.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal traces proto: %v", err)
+	}
+	events, err := DecodeTracesProto(raw)
 	if err != nil {
 		t.Fatalf("DecodeTracesProto failed: %v", err)
 	}
@@ -149,59 +164,80 @@ func TestDecodeTracesProto(t *testing.T) {
 	if ev.Attrs["status.code"] != "ERROR" || ev.Attrs["status.message"] != "db pool exhausted" || ev.Attrs["parent_span_id"] != "0102030405060708" {
 		t.Fatalf("unexpected status/parent attrs: %+v", ev.Attrs)
 	}
+	if ev.Attrs["span.events_count"] != int64(1) || ev.Attrs["span.links_count"] != int64(1) {
+		t.Fatalf("missing span events/links counts: %+v", ev.Attrs)
+	}
 }
 
 func TestDecodeMetricsProtoAndJSON(t *testing.T) {
-	// 1. Protobuf Gauge (as_double) + Sum (as_int) + Histogram (count/sum/min/max).
-	dpGauge := pbConcat(
-		pbFixed64(3, 1735000030000000000),
-		pbDouble(4, 72.5),
-		pbBytes(7, pbKVStr("host", "node-1")),
-	)
-	mGauge := pbConcat(
-		pbString(1, "cpu.utilization"),
-		pbString(3, "%"),
-		pbBytes(5, pbBytes(1, dpGauge)),
-	)
+	req := &colmetricspb.ExportMetricsServiceRequest{
+		ResourceMetrics: []*metricspb.ResourceMetrics{{
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kvStr("service.name", "gateway")}},
+			ScopeMetrics: []*metricspb.ScopeMetrics{{
+				Scope: &commonpb.InstrumentationScope{Name: "runtime"},
+				Metrics: []*metricspb.Metric{
+					{
+						Name: "cpu.utilization",
+						Unit: "%",
+						Data: &metricspb.Metric_Gauge{Gauge: &metricspb.Gauge{
+							DataPoints: []*metricspb.NumberDataPoint{{
+								TimeUnixNano: 1735000030000000000,
+								Value:        &metricspb.NumberDataPoint_AsDouble{AsDouble: 72.5},
+								Attributes:   []*commonpb.KeyValue{kvStr("host", "node-1")},
+							}},
+						}},
+					},
+					{
+						Name: "http.requests",
+						Unit: "1",
+						Data: &metricspb.Metric_Sum{Sum: &metricspb.Sum{
+							DataPoints: []*metricspb.NumberDataPoint{{
+								TimeUnixNano: 1735000031000000000,
+								Value:        &metricspb.NumberDataPoint_AsInt{AsInt: 42},
+							}},
+						}},
+					},
+					{
+						Name: "http.server.duration",
+						Unit: "ms",
+						Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{
+							DataPoints: []*metricspb.HistogramDataPoint{{
+								TimeUnixNano: 1735000032000000000,
+								Count:        4,
+								Sum:          f64Ptr(800.0),
+								Min:          f64Ptr(50.0),
+								Max:          f64Ptr(420.0),
+							}},
+						}},
+					},
+					{
+						Name: "rpc.latency",
+						Unit: "ms",
+						Data: &metricspb.Metric_ExponentialHistogram{ExponentialHistogram: &metricspb.ExponentialHistogram{
+							DataPoints: []*metricspb.ExponentialHistogramDataPoint{{
+								TimeUnixNano: 1735000033000000000,
+								Count:        5,
+								Sum:          f64Ptr(250.0),
+								Min:          f64Ptr(10.0),
+								Max:          f64Ptr(120.0),
+							}},
+						}},
+					},
+				},
+			}},
+		}},
+	}
 
-	dpSum := pbConcat(
-		pbFixed64(3, 1735000031000000000),
-		pbFixed64(6, 42),
-	)
-	mSum := pbConcat(
-		pbString(1, "http.requests"),
-		pbString(3, "1"),
-		pbBytes(7, pbBytes(1, dpSum)),
-	)
-
-	dpHist := pbConcat(
-		pbFixed64(3, 1735000032000000000),
-		pbFixed64(4, 4),
-		pbDouble(5, 800.0),
-		pbDouble(11, 50.0),
-		pbDouble(12, 420.0),
-	)
-	mHist := pbConcat(
-		pbString(1, "http.server.duration"),
-		pbString(3, "ms"),
-		pbBytes(9, pbBytes(1, dpHist)),
-	)
-
-	sm := pbConcat(
-		pbBytes(1, pbString(1, "runtime")),
-		pbBytes(2, mGauge),
-		pbBytes(2, mSum),
-		pbBytes(2, mHist),
-	)
-	res := pbBytes(1, pbKVStr("service.name", "gateway"))
-	req := pbBytes(1, pbConcat(pbBytes(1, res), pbBytes(2, sm)))
-
-	evs, err := DecodeMetricsProto(req)
+	raw, err := proto.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal metrics proto: %v", err)
+	}
+	evs, err := DecodeMetricsProto(raw)
 	if err != nil {
 		t.Fatalf("DecodeMetricsProto failed: %v", err)
 	}
-	if len(evs) != 3 {
-		t.Fatalf("expected 3 metric events, got %d", len(evs))
+	if len(evs) != 4 {
+		t.Fatalf("expected 4 metric events, got %d", len(evs))
 	}
 	if evs[0].Kind != wire.KindMetric || evs[0].Attrs["metric.name"] != "cpu.utilization" || evs[0].Attrs["value"] != 72.5 || evs[0].Attrs["host"] != "node-1" {
 		t.Fatalf("unexpected gauge event: %+v", evs[0])
@@ -212,8 +248,10 @@ func TestDecodeMetricsProtoAndJSON(t *testing.T) {
 	if evs[2].Attrs["metric.name"] != "http.server.duration" || evs[2].Attrs["value"] != 200.0 || evs[2].Attrs["max"] != 420.0 {
 		t.Fatalf("unexpected histogram event: %+v", evs[2])
 	}
+	if evs[3].Attrs["metric.type"] != "exponential_histogram" || evs[3].Attrs["value"] != 50.0 || evs[3].Attrs["min"] != 10.0 {
+		t.Fatalf("unexpected exponential histogram event: %+v", evs[3])
+	}
 
-	// 2. JSON ExportMetricsServiceRequest.
 	jsonBody := `{
 		"resourceMetrics": [{
 			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]},

@@ -5,6 +5,7 @@ bin_dir := "bin"
 engine_src := "src"
 engine_bin := bin_dir + "/kiba-engine"
 gateway_bin := bin_dir + "/kiba-gateway"
+cli_bin := bin_dir + "/kibactl"
 operator_bin := bin_dir + "/kiba-operator"
 
 # Show available recipes
@@ -12,10 +13,10 @@ default:
     @just --list
 
 # Build all binaries (dev)
-build: build-engine build-gateway build-operator
+build: build-engine build-gateway build-cli build-operator
 
 # Build all binaries (release / optimized)
-build-release: build-engine-release build-gateway-release build-operator-release
+build-release: build-engine-release build-gateway-release build-cli-release build-operator-release
 
 # Build the Odin OLAP engine (dev)
 build-engine:
@@ -37,6 +38,16 @@ build-gateway-release: ui-build
     mkdir -p {{bin_dir}}
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o {{gateway_bin}} ./cmd/kiba-gateway
 
+# Build the kibactl CLI (dev)
+build-cli:
+    mkdir -p {{bin_dir}}
+    go build -o {{cli_bin}} ./cmd/kibactl
+
+# Build the kibactl CLI (optimized, stripped)
+build-cli-release:
+    mkdir -p {{bin_dir}}
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o {{cli_bin}} ./cmd/kibactl
+
 # Install Vite+ Web UI dependencies via pnpm
 ui-install:
     cd ui && pnpm install --frozen-lockfile
@@ -53,18 +64,18 @@ ui-check:
 ui-build:
     cd ui && pnpm run build
 
-# Build the zero-dependency Go Kubernetes operator (dev)
+# Build the Go Kubernetes operator (dev)
 build-operator:
     mkdir -p {{bin_dir}}
     cd deploy/operator && go build -o ../../{{operator_bin}} ./cmd/kiba-operator
 
-# Build the zero-dependency Go Kubernetes operator (optimized, stripped)
+# Build the Go Kubernetes operator (optimized, stripped)
 build-operator-release:
     mkdir -p {{bin_dir}}
     cd deploy/operator && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../{{operator_bin}} ./cmd/kiba-operator
 
-# Run all unit test suites (Odin engine, Go services/SDK, and K8s operator)
-test: test-engine test-services test-operator
+# Run all unit test suites (Odin engine, Go services/SDK, K8s operator, and TS/Python SDKs)
+test: test-engine test-services test-operator test-sdks
 
 # Run Odin engine tests across all packages
 test-engine:
@@ -77,6 +88,11 @@ test-services:
 # Run Kubernetes operator tests
 test-operator:
     cd deploy/operator && go test -race -count=1 ./...
+
+# Run TypeScript and Python KPLN v1 SDK parity & client tests
+test-sdks:
+    cd sdk/typescript && node --experimental-strip-types --test test/kplan.test.ts
+    cd sdk/python && python3 -m unittest discover -s tests -v
 
 # Build Odin engine and run live 3-shard Go gateway <-> Odin shard cluster integration tests
 test-cluster: build-engine

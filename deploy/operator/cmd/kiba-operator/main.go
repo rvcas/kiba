@@ -1,104 +1,88 @@
 package main
 
 import (
-	"context"
 	"flag"
-	"fmt"
-	"log"
-	"net/http"
-	"os/signal"
-	"syscall"
+	"os"
 	"time"
 
-	"github.com/rvcas/kiba/deploy/operator/internal/k8s"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/rvcas/kiba/deploy/operator/internal/api"
 	"github.com/rvcas/kiba/deploy/operator/internal/reconciler"
 )
 
+func newScheme() *runtime.Scheme {
+	s := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(s))
+	utilruntime.Must(appsv1.AddToScheme(s))
+	utilruntime.Must(corev1.AddToScheme(s))
+	utilruntime.Must(api.AddToScheme(s))
+	return s
+}
+
 func main() {
-	apiServer := flag.String("apiserver", "", "Optional Kubernetes API server URL (defaults to in-cluster ServiceAccount config)")
-	token := flag.String("token", "", "Optional bearer token when using -apiserver")
 	namespace := flag.String("namespace", "", "Namespace to watch (empty = all namespaces)")
-	resync := flag.Duration("resync", 10*time.Second, "Reconciliation interval")
+	resync := flag.Duration("resync", 10*time.Second, "Reconciliation resync interval")
 	healthAddr := flag.String("health-addr", ":8081", "Operator health probe HTTP listen address")
+	leaderElect := flag.Bool("leader-elect", false, "Enable leader election for multi-replica operator deployments")
+	zapOpts := zap.Options{Development: false}
+	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
-	var client *k8s.Client
-	var err error
-	if *apiServer != "" {
-		client = k8s.NewClient(*apiServer, *token, nil)
-	} else {
-		client, err = k8s.NewInClusterClient()
-		if err != nil {
-			log.Fatalf("kiba-operator init failed: %v", err)
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
+	setupLog := ctrl.Log.WithName("setup")
+
+	opts := ctrl.Options{
+		Scheme:                 newScheme(),
+		HealthProbeBindAddress: *healthAddr,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		LeaderElection:         *leaderElect,
+		LeaderElectionID:       "kiba-operator.kiba.dev",
+	}
+	if *namespace != "" {
+		opts.Cache = cache.Options{
+			DefaultNamespaces: map[string]cache.Config{
+				*namespace: {},
+			},
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	// Health & readiness HTTP probes for the operator Pod itself.
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintln(w, "ok")
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !client.AuthHealthy() {
-			http.Error(w, "serviceaccount auth unhealthy", http.StatusServiceUnavailable)
-			return
-		}
-		_, _ = fmt.Fprintln(w, "ok")
-	})
-	healthSrv := &http.Server{
-		Addr:              *healthAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	go func() {
-		log.Printf("kiba-operator probes listening on %s", *healthAddr)
-		if err := healthSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("health server error: %v", err)
-		}
-	}()
-
-	reconcileOnce := func() {
-		listCtx, listCancel := context.WithTimeout(ctx, 30*time.Second)
-		clusters, err := client.ListKibaClusters(listCtx, *namespace)
-		listCancel()
-		if err != nil {
-			log.Printf("list KibaClusters error: %v", err)
-			return
-		}
-		for _, cl := range clusters {
-			rCtx, rCancel := context.WithTimeout(ctx, 2*time.Minute)
-			st, err := reconciler.ReconcileCluster(rCtx, client, cl)
-			rCancel()
-			if err != nil {
-				log.Printf("reconcile %s/%s failed: %v", cl.Metadata.Namespace, cl.Metadata.Name, err)
-				continue
-			}
-			log.Printf("reconciled %s/%s -> phase=%s shards=%d/%d gateways=%d/%d rebalanced=%d msg=%q",
-				cl.Metadata.Namespace, cl.Metadata.Name, st.Phase,
-				st.ReadyShards, st.DesiredShards, st.ReadyGateways, st.DesiredGateways,
-				st.RebalancedShards, st.Message)
-		}
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), opts)
+	if err != nil {
+		setupLog.Error(err, "unable to create manager")
+		os.Exit(1)
 	}
 
-	log.Printf("kiba-operator started | namespace=%q | resync=%s", *namespace, *resync)
-	reconcileOnce()
+	if err := (&reconciler.KibaClusterReconciler{
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		ResyncInterval: *resync,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "KibaCluster")
+		os.Exit(1)
+	}
 
-	ticker := time.NewTicker(*resync)
-	defer ticker.Stop()
+	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		setupLog.Error(err, "unable to set up healthz check")
+		os.Exit(1)
+	}
+	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		setupLog.Error(err, "unable to set up readyz check")
+		os.Exit(1)
+	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			log.Printf("kiba-operator shutting down")
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = healthSrv.Shutdown(shutdownCtx)
-			return
-		case <-ticker.C:
-			reconcileOnce()
-		}
+	setupLog.Info("starting kiba-operator", "namespace", *namespace, "resync", resync.String(), "leaderElect", *leaderElect)
+	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+		setupLog.Error(err, "problem running manager")
+		os.Exit(1)
 	}
 }
