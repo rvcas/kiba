@@ -1,12 +1,31 @@
 import { Pause, Play, Radio, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
+import { Select, type SelectOption } from '../components/ui/Select';
 import { Sheet } from '../components/ui/Sheet';
 import { type TailEvent, buildTailUrl, formatDateTime, formatTimestamp, severityMeta } from '../lib/api';
 
 const MAX_TAIL_ROWS = 500;
 
 type StreamState = 'live' | 'paused' | 'reconnecting';
+type TailKindFilter = 'all' | 'log' | 'span' | 'metric' | 'event';
+type TailSevFilter = '0' | '9' | '13' | '17' | '21';
+
+const KIND_OPTIONS: readonly SelectOption<TailKindFilter>[] = [
+    { value: 'all', label: 'All kinds' },
+    { value: 'log', label: 'log' },
+    { value: 'span', label: 'span' },
+    { value: 'metric', label: 'metric' },
+    { value: 'event', label: 'event' },
+];
+
+const SEV_OPTIONS: readonly SelectOption<TailSevFilter>[] = [
+    { value: '0', label: 'Any sev' },
+    { value: '9', label: 'INFO+ (9)' },
+    { value: '13', label: 'WARN+ (13)' },
+    { value: '17', label: 'ERROR+ (17)' },
+    { value: '21', label: 'FATAL (21)' },
+];
 
 function kindToneStr(kind: string): 'neutral' | 'info' | 'metric' | 'ok' {
     switch (kind) {
@@ -32,8 +51,8 @@ export function TailView({
     const [paused, setPaused] = useState(false);
     const [streamState, setStreamState] = useState<StreamState>('reconnecting');
     const [service, setService] = useState('');
-    const [kind, setKind] = useState('');
-    const [minSev, setMinSev] = useState('0');
+    const [kind, setKind] = useState<TailKindFilter>('all');
+    const [minSev, setMinSev] = useState<TailSevFilter>('0');
     const [traceId, setTraceId] = useState('');
     const [query, setQuery] = useState('');
     const [eps, setEps] = useState(0);
@@ -44,7 +63,7 @@ export function TailView({
         () =>
             buildTailUrl({
                 service,
-                kind,
+                kind: kind === 'all' ? undefined : kind,
                 min_sev: Number(minSev) || 0,
                 trace_id: traceId,
                 q: query,
@@ -118,30 +137,13 @@ export function TailView({
                         placeholder="service…"
                         aria-label="Filter by service"
                     />
-                    <select
-                        data-slot="tail-input"
-                        value={kind}
-                        onChange={(e) => setKind(e.target.value)}
-                        aria-label="Filter by kind"
-                    >
-                        <option value="">All kinds</option>
-                        <option value="log">log</option>
-                        <option value="span">span</option>
-                        <option value="metric">metric</option>
-                        <option value="event">event</option>
-                    </select>
-                    <select
-                        data-slot="tail-input"
+                    <Select label="Filter by kind" value={kind} options={KIND_OPTIONS} onChange={setKind} />
+                    <Select
+                        label="Filter by minimum severity"
                         value={minSev}
-                        onChange={(e) => setMinSev(e.target.value)}
-                        aria-label="Filter by minimum severity"
-                    >
-                        <option value="0">Any sev</option>
-                        <option value="9">INFO+ (9)</option>
-                        <option value="13">WARN+ (13)</option>
-                        <option value="17">ERROR+ (17)</option>
-                        <option value="21">FATAL (21)</option>
-                    </select>
+                        options={SEV_OPTIONS}
+                        onChange={setMinSev}
+                    />
                     <input
                         data-slot="tail-input"
                         value={query}
