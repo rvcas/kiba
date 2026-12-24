@@ -181,6 +181,7 @@ export function TracesView({
     refreshNonce,
     readonly,
     onExploreService,
+    onFilterSpan,
     onSeedDemo,
     seeding,
 }: {
@@ -189,6 +190,7 @@ export function TracesView({
     refreshNonce: number;
     readonly: boolean;
     onExploreService: (service: string) => void;
+    onFilterSpan?: (spanId: string) => void;
     onSeedDemo: () => void;
     seeding: boolean;
 }) {
@@ -671,18 +673,33 @@ export function TracesView({
                 subtitle={selectedSpan ? `${selectedSpan.service} · span_id ${selectedSpan.spanId}` : undefined}
                 footer={
                     selectedSpan ? (
-                        <button
-                            type="button"
-                            data-component="btn"
-                            data-variant="primary"
-                            onClick={() => {
-                                const svc = selectedSpan.service;
-                                setSelectedSpan(null);
-                                onExploreService(svc);
-                            }}
-                        >
-                            Query {selectedSpan.service} in KQL
-                        </button>
+                        <div data-slot="badge-row">
+                            {onFilterSpan && (
+                                <button
+                                    type="button"
+                                    data-component="btn"
+                                    onClick={() => {
+                                        const sid = selectedSpan.spanId;
+                                        setSelectedSpan(null);
+                                        onFilterSpan(sid);
+                                    }}
+                                >
+                                    Filter span_id in KQL
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                data-component="btn"
+                                data-variant="primary"
+                                onClick={() => {
+                                    const svc = selectedSpan.service;
+                                    setSelectedSpan(null);
+                                    onExploreService(svc);
+                                }}
+                            >
+                                Query {selectedSpan.service} in KQL
+                            </button>
+                        </div>
                     ) : undefined
                 }
             >
@@ -712,7 +729,23 @@ export function TracesView({
                                 </tr>
                                 <tr>
                                     <th>span_id</th>
-                                    <td>{selectedSpan.spanId}</td>
+                                    <td>
+                                        {onFilterSpan ? (
+                                            <button
+                                                type="button"
+                                                data-slot="filter-link"
+                                                onClick={() => {
+                                                    const sid = selectedSpan.spanId;
+                                                    setSelectedSpan(null);
+                                                    onFilterSpan(sid);
+                                                }}
+                                            >
+                                                {selectedSpan.spanId}
+                                            </button>
+                                        ) : (
+                                            selectedSpan.spanId
+                                        )}
+                                    </td>
                                 </tr>
                                 {selectedSpan.parentSpanId && (
                                     <tr>

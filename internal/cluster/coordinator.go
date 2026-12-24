@@ -285,6 +285,88 @@ func (c *Coordinator) TierAll(olderThanNS int64, forceAll bool) ([]wire.TierCold
 	return results, nil
 }
 
+// Fields queries observed-field metadata across all shards in parallel, tolerating unhealthy
+// replicas as long as at least one shard responds, and merges/sorts the combined summaries.
+func (c *Coordinator) Fields() ([]wire.FieldSummary, error) {
+	n := len(c.clients)
+	results := make([][]wire.FieldSummary, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i, cl := range c.clients {
+		wg.Add(1)
+		go func(idx int, client *wire.ShardClient) {
+			defer wg.Done()
+			fs, err := client.ListFields()
+			if err != nil {
+				errs[idx] = fmt.Errorf("shard %s: %w", client.Addr(), err)
+				return
+			}
+			results[idx] = fs
+		}(i, cl)
+	}
+	wg.Wait()
+
+	succeeded := 0
+	var firstErr error
+	for i := range errs {
+		if errs[i] == nil {
+			succeeded++
+		} else if firstErr == nil {
+			firstErr = errs[i]
+		}
+	}
+	if succeeded == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return []wire.FieldSummary{}, nil
+	}
+
+	const maxSamples = 32
+	merged := make(map[string]*wire.FieldSummary)
+	sampleSeen := make(map[string]map[string]struct{})
+	for _, list := range results {
+		for _, f := range list {
+			cur, ok := merged[f.Name]
+			if !ok {
+				cp := &wire.FieldSummary{
+					Name:         f.Name,
+					TypeMask:     f.TypeMask,
+					SegmentCount: f.SegmentCount,
+					DocCount:     f.DocCount,
+				}
+				merged[f.Name] = cp
+				sampleSeen[f.Name] = make(map[string]struct{}, len(f.Samples))
+				cur = cp
+			} else {
+				cur.TypeMask |= f.TypeMask
+				cur.SegmentCount += f.SegmentCount
+				cur.DocCount += f.DocCount
+			}
+			seen := sampleSeen[f.Name]
+			for _, sv := range f.Samples {
+				if len(cur.Samples) >= maxSamples {
+					break
+				}
+				if _, exists := seen[sv]; !exists {
+					seen[sv] = struct{}{}
+					cur.Samples = append(cur.Samples, sv)
+				}
+			}
+		}
+	}
+
+	out := make([]wire.FieldSummary, 0, len(merged))
+	for _, f := range merged {
+		f.Types = wire.FieldTypesFromMask(f.TypeMask)
+		out = append(out, *f)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
 // CompactAll triggers L0 -> L1 compaction on every shard in parallel.
 func (c *Coordinator) CompactAll() ([]uint32, error) {
 	counts := make([]uint32, len(c.clients))

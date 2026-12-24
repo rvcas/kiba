@@ -428,3 +428,153 @@ test_kql_plan_validation_escaping_dict_guard_and_zero_trace :: proc(t: ^testing.
 		testing.expect_value(t, len(res.event_rows), 4)
 	}
 }
+
+@(test)
+test_kql_v2_predicates :: proc(t: ^testing.T) {
+	tmp_dir, derr := os.make_directory_temp("", "kiba-kql-v2-test-*", context.allocator)
+	testing.expect(t, derr == nil, "make_directory_temp must succeed")
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir)
+	}
+
+	opts := shard.shard_options_default()
+	opts.memtable_max_rows = 64
+	opts.sync_mode = .None
+	opts.write_opts.granule_rows = 16
+	opts.write_opts.promote_pct = 40
+
+	s, _, ok := shard.shard_open(tmp_dir, opts)
+	testing.expect(t, ok, "shard_open must succeed")
+	defer shard.shard_close(&s)
+
+	pb := batch.payload_builder_init()
+	defer batch.payload_builder_destroy(&pb)
+
+	now_ns: i64 = 1_700_000_000_000_000_000
+
+	add_row := proc(t: ^testing.T, s: ^shard.Shard, pb: ^batch.Payload_Builder, ts: i64, service, body, sparse_note: string) {
+		batch.payload_builder_reset(pb)
+		batch.payload_put_str(pb, "service", service)
+		batch.payload_put_str(pb, "body", body)
+		if len(sparse_note) > 0 {
+			batch.payload_put_str(pb, "note", sparse_note)
+		}
+		testing.expect(
+			t,
+			shard.shard_append(
+				s,
+				batch.Event_Envelope{
+					timestamp_ns = ts,
+					shard_key    = 1,
+					kind         = .Log,
+					severity     = 1,
+				},
+				batch.payload_builder_bytes(pb),
+			),
+			"shard_append must succeed",
+		)
+	}
+
+	// Flushed segment rows (service & body promoted, note stays sparse)
+	add_row(t, &s, &pb, now_ns - 500, "auth-api", "timeout connecting to db", "retry-alpha")
+	add_row(t, &s, &pb, now_ns - 400, "auth-worker", "connection refused by upstream", "")
+	add_row(t, &s, &pb, now_ns - 300, "billing-api", "http 503 error", "")
+	add_row(t, &s, &pb, now_ns - 200, "gateway-edge", "ok health check", "")
+	testing.expect(t, shard.shard_flush(&s))
+
+	// Hot memtable rows (not flushed)
+	add_row(t, &s, &pb, now_ns - 100, "auth-proxy", "timeout in upstream tls", "retry-beta")
+	add_row(t, &s, &pb, now_ns - 50, "search-api", "ok response", "")
+
+	// Regex =~ across promoted + memtable
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | body =~ "timeout|refused|50[0-9]"`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect_value(t, res.matched_rows, u64(4))
+	}
+	// Regex !~ across promoted + memtable
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | body !~ "timeout|refused|50[0-9]"`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect_value(t, res.matched_rows, u64(2))
+	}
+	// Regex =~ zero-match dict pruning on promoted column
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | service =~ "^zzz-missing-[0-9]+$"`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect_value(t, res.matched_rows, u64(0))
+		testing.expect_value(t, res.stats.segments_pruned, u32(1))
+	}
+	// starts_with across promoted + memtable
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | service starts_with "auth-"`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect_value(t, res.matched_rows, u64(3))
+	}
+	// ends_with across promoted + memtable
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | service ends_with "-api"`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect_value(t, res.matched_rows, u64(3))
+	}
+	// Sparse tail + memtable regex & starts_with
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | note =~ "^retry-(alpha|beta)$"`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect_value(t, res.matched_rows, u64(2))
+	}
+	{
+		res, emsg, qok := execute_dsl(&s, `@all | note starts_with "retry-"`, now_ns)
+		testing.expect(t, qok, emsg)
+		defer query_result_destroy(&res)
+		testing.expect_value(t, res.matched_rows, u64(2))
+	}
+	// Invalid regex rejected during DSL compile
+	{
+		plan_bytes, _, cok := compile_dsl_to_plan(`@all | body =~ "[unclosed"`, now_ns)
+		testing.expect(t, !cok, "expected invalid regex to fail compile_dsl_to_plan")
+		if len(plan_bytes) > 0 { delete(plan_bytes) }
+	}
+	// Invalid regex rejected in plan_open (raw binary KPLN v1 with bad pattern)
+	{
+		buf := make([dynamic]u8)
+		defer delete(buf)
+		pat := "[unclosed"
+		fld := "body"
+		hdr := Plan_Header{
+			magic       = KPLN_MAGIC,
+			version     = u16le(KPLN_VERSION),
+			result_mode = u8(Result_Mode.Rows),
+			expr_count  = u16le(1),
+			root_expr   = i16le(0),
+			sort_col_idx = i16le(-1),
+		}
+		expr := Plan_Expr{
+			op         = u8(Plan_Op.Regex),
+			field_kind = u8(Field_Kind.Attr),
+			val_type   = u8(Plan_Val_Type.String),
+			a          = u32le(0),
+			b          = u32le(len(fld)),
+			c          = u32le(len(fld)),
+		}
+		hdr_b := transmute([size_of(Plan_Header)]u8)hdr
+		expr_b := transmute([size_of(Plan_Expr)]u8)expr
+		append(&buf, ..hdr_b[:])
+		append(&buf, ..expr_b[:])
+		append(&buf, ..transmute([]u8)fld)
+		plen := u32le(len(pat))
+		plen_b := transmute([4]u8)plen
+		append(&buf, ..plen_b[:])
+		append(&buf, ..transmute([]u8)pat)
+		_, pok := plan_open(buf[:])
+		testing.expect(t, !pok, "expected invalid regex to fail plan_open")
+	}
+}
+

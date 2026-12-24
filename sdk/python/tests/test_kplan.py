@@ -8,6 +8,7 @@ from kiba_kplan import (
     KPlanBuilder,
     and_,
     contains,
+    ends_with,
     eq_bool,
     eq_str,
     eq_trace,
@@ -15,7 +16,11 @@ from kiba_kplan import (
     gt_int,
     gte_int,
     not_,
+    not_regex,
+    Op,
     or_,
+    regex,
+    starts_with,
 )
 
 GOLDEN_HEX = (
@@ -99,6 +104,24 @@ class TestKPlanPythonSDK(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_kql_v2_predicate_ops(self):
+        raw = (
+            KPlanBuilder()
+            .where(
+                and_(
+                    and_(regex("body", "err|timeout"), not_regex("body", "health")),
+                    and_(starts_with("service", "auth-"), ends_with("service", "-api")),
+                )
+            )
+            .take(10)
+            .build()
+        )
+        self.assertEqual(int.from_bytes(raw[24:26], "little"), 7)
+        self.assertEqual(
+            [raw[40 + 0 * 16], raw[40 + 1 * 16], raw[40 + 3 * 16], raw[40 + 4 * 16]],
+            [int(Op.REGEX), int(Op.NOT_REGEX), int(Op.STARTS_WITH), int(Op.ENDS_WITH)],
+        )
 
 
 if __name__ == "__main__":

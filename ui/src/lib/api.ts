@@ -87,6 +87,46 @@ export interface CompactResponse {
     compacted_per_shard: number[];
 }
 
+export interface FieldSummary {
+    name: string;
+    type_mask: number;
+    types: string[];
+    segment_count: number;
+    doc_count: number;
+    samples?: string[];
+}
+
+export interface TailEvent {
+    timestamp_ns: number;
+    timestamp_ns_str: string;
+    kind: string;
+    severity: number;
+    trace_id?: string;
+    span_id?: string;
+    service?: string;
+    body?: string;
+    attrs?: Record<string, unknown>;
+}
+
+export interface TailFilters {
+    service?: string;
+    kind?: string;
+    min_sev?: number;
+    trace_id?: string;
+    q?: string;
+}
+
+export function buildTailUrl(filters: TailFilters): string {
+    const params = new URLSearchParams();
+    if (filters.service?.trim()) params.set('service', filters.service.trim());
+    if (filters.kind?.trim()) params.set('kind', filters.kind.trim());
+    if (filters.min_sev && filters.min_sev > 0) params.set('min_sev', String(filters.min_sev));
+    if (filters.trace_id?.trim()) params.set('trace_id', filters.trace_id.trim());
+    if (filters.q?.trim()) params.set('q', filters.q.trim());
+    const qs = params.toString();
+    return qs ? `/v1/tail?${qs}` : '/v1/tail';
+}
+
 async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
     const resp = await fetch(url, init);
     const text = await resp.text();
@@ -141,6 +181,11 @@ export async function runKQL(
 
 export function fetchUIStatus(signal?: AbortSignal): Promise<UIStatusResponse> {
     return requestJSON<UIStatusResponse>('/v1/ui/status', { signal });
+}
+
+export async function fetchFields(signal?: AbortSignal): Promise<FieldSummary[]> {
+    const res = await requestJSON<{ fields?: FieldSummary[] }>('/v1/fields', { signal });
+    return res.fields ?? [];
 }
 
 export function adminFlush(): Promise<{ status: string }> {

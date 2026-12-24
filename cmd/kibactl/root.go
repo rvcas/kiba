@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"os/signal"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -80,6 +85,8 @@ func newRootCmd() *cobra.Command {
 	cmd.AddCommand(
 		newQueryCmd(opts),
 		newStatusCmd(opts),
+		newFieldsCmd(opts),
+		newTailCmd(opts),
 		newIngestCmd(opts),
 		newAdminCmd(opts),
 	)
@@ -214,6 +221,168 @@ func newStatusCmd(opts *cliOptions) *cobra.Command {
 			return tw.Flush()
 		},
 	}
+}
+
+func newFieldsCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "fields",
+		Short: "List observed fields, types, document counts, and sample values",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			data, code, err := opts.doJSON(http.MethodGet, "/v1/fields", nil, "", false)
+			if err != nil {
+				return err
+			}
+			if code < 200 || code >= 300 {
+				return fmt.Errorf("fields failed (HTTP %d): %s", code, strings.TrimSpace(string(data)))
+			}
+			if opts.output == "json" {
+				_, _ = cmd.OutOrStdout().Write(append(bytes.TrimSpace(data), '\n'))
+				return nil
+			}
+			var resp struct {
+				Fields []struct {
+					Name         string   `json:"name"`
+					Types        []string `json:"types"`
+					SegmentCount uint32   `json:"segment_count"`
+					DocCount     uint64   `json:"doc_count"`
+					Samples      []string `json:"samples"`
+				} `json:"fields"`
+			}
+			if err := json.Unmarshal(data, &resp); err != nil {
+				return err
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "FIELD\tTYPES\tSEGMENTS\tDOCS\tSAMPLES")
+			for _, f := range resp.Fields {
+				samples := f.Samples
+				if len(samples) > 4 {
+					samples = samples[:4]
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\n",
+					f.Name, strings.Join(f.Types, ","), f.SegmentCount, f.DocCount, strings.Join(samples, ", "))
+			}
+			return tw.Flush()
+		},
+	}
+}
+
+func newTailCmd(opts *cliOptions) *cobra.Command {
+	var (
+		service string
+		kind    string
+		minSev  int
+		traceID string
+		query   string
+	)
+	cmd := &cobra.Command{
+		Use:   "tail",
+		Short: "Stream newly ingested telemetry events in real time via SSE",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			params := url.Values{}
+			if service != "" {
+				params.Set("service", service)
+			}
+			if kind != "" {
+				params.Set("kind", kind)
+			}
+			if minSev > 0 {
+				params.Set("min_sev", strconv.Itoa(minSev))
+			}
+			if traceID != "" {
+				params.Set("trace_id", traceID)
+			}
+			if query != "" {
+				params.Set("q", query)
+			}
+			target := opts.url("/v1/tail")
+			if enc := params.Encode(); enc != "" {
+				target += "?" + enc
+			}
+
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Accept", "text/event-stream")
+			// Streaming SSE endpoints have no fixed wall-clock timeout.
+			client := &http.Client{}
+			resp, err := client.Do(req)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				return fmt.Errorf("tail failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			}
+
+			out := cmd.OutOrStdout()
+			sc := bufio.NewScanner(resp.Body)
+			sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+			eventName := ""
+			for sc.Scan() {
+				line := sc.Text()
+				if line == "" {
+					eventName = ""
+					continue
+				}
+				if strings.HasPrefix(line, "event: ") {
+					eventName = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+					continue
+				}
+				if !strings.HasPrefix(line, "data: ") || eventName == "ready" {
+					continue
+				}
+				payload := strings.TrimPrefix(line, "data: ")
+				if opts.output == "json" {
+					fmt.Fprintln(out, payload)
+					continue
+				}
+				var ev struct {
+					TimestampNS int64  `json:"timestamp_ns"`
+					Kind        string `json:"kind"`
+					Severity    uint8  `json:"severity"`
+					Service     string `json:"service"`
+					Body        string `json:"body"`
+					TraceID     string `json:"trace_id"`
+				}
+				if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+					fmt.Fprintln(out, payload)
+					continue
+				}
+				ts := time.Unix(0, ev.TimestampNS).UTC().Format(time.RFC3339)
+				svc := ev.Service
+				if svc == "" {
+					svc = "-"
+				}
+				trace := ""
+				if ev.TraceID != "" {
+					short := ev.TraceID
+					if len(short) > 12 {
+						short = short[:12]
+					}
+					trace = " trace=" + short
+				}
+				fmt.Fprintf(out, "%s  %-6s sev=%-2d  %s  %s%s\n", ts, ev.Kind, ev.Severity, svc, ev.Body, trace)
+			}
+			if err := sc.Err(); err != nil && ctx.Err() == nil {
+				return err
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&service, "service", "", "Filter by service substring")
+	cmd.Flags().StringVar(&kind, "kind", "", "Filter by kind (log|span|metric|event)")
+	cmd.Flags().IntVar(&minSev, "min-sev", 0, "Minimum severity (0..255)")
+	cmd.Flags().StringVar(&traceID, "trace-id", "", "Filter by exact trace ID hex")
+	cmd.Flags().StringVar(&query, "q", "", "Case-insensitive substring filter over service/body/attrs")
+	return cmd
 }
 
 func newIngestCmd(opts *cliOptions) *cobra.Command {

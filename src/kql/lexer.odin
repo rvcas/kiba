@@ -29,15 +29,17 @@ Token_Tag :: enum u8 {
 	Lte,       // <=
 	Gt,        // >
 	Gte,       // >=
-	TildeEq,   // ~= (substring / prefix match)
+	TildeEq,        // ~= (substring match)
+	EqTilde,        // =~ (regex match)
+	BangTilde,      // !~ (regex not-match)
 
 	// Literals & identifiers
-	Ident,     // service, http.status, latency_ms, etc.
-	Int,       // 250, -10
-	Float,     // 73.5
-	Duration,  // 15m, 1s, 6h, 7d, 500ms, 100us, 50ns
-	String,    // "checkout"
-	Hex_Id,    // 32-char trace_id or 16-char span_id hex literal
+	Ident,          // service, http.status, latency_ms, etc.
+	Int,            // 250, -10
+	Float,          // 73.5
+	Duration,       // 15m, 1s, 6h, 7d, 500ms, 100us, 50ns
+	String,         // "checkout"
+	Hex_Id,         // 32-char trace_id or 16-char span_id hex literal
 
 	// Keywords
 	Kw_All,
@@ -48,6 +50,8 @@ Token_Tag :: enum u8 {
 	Kw_Take,
 	Kw_In,
 	Kw_Exists,
+	Kw_Starts_With,
+	Kw_Ends_With,
 	Kw_True,
 	Kw_False,
 	Kw_Null,
@@ -111,9 +115,11 @@ classify_ident :: proc(word: string) -> Token_Tag {
 	case "top":    return .Kw_Top
 	case "sort":   return .Kw_Sort
 	case "take":   return .Kw_Take
-	case "in":     return .Kw_In
-	case "exists": return .Kw_Exists
-	case "true":   return .Kw_True
+	case "in":          return .Kw_In
+	case "exists":      return .Kw_Exists
+	case "starts_with": return .Kw_Starts_With
+	case "ends_with":   return .Kw_Ends_With
+	case "true":        return .Kw_True
 	case "false":  return .Kw_False
 	case "null":   return .Kw_Null
 	case "asc":    return .Kw_Asc
@@ -191,6 +197,9 @@ lex :: proc(source: string, allocator := context.allocator) -> Token_List {
 			if i + 1 < n && source[i+1] == '=' {
 				append_soa(&tl.tokens, Token{tag = .Neq, start = start, len = 2})
 				i += 2
+			} else if i + 1 < n && source[i+1] == '~' {
+				append_soa(&tl.tokens, Token{tag = .BangTilde, start = start, len = 2})
+				i += 2
 			} else {
 				append_soa(&tl.tokens, Token{tag = .Bang, start = start, len = 1})
 				i += 1
@@ -198,6 +207,9 @@ lex :: proc(source: string, allocator := context.allocator) -> Token_List {
 		case '=':
 			if i + 1 < n && source[i+1] == '=' {
 				append_soa(&tl.tokens, Token{tag = .Eq, start = start, len = 2})
+				i += 2
+			} else if i + 1 < n && source[i+1] == '~' {
+				append_soa(&tl.tokens, Token{tag = .EqTilde, start = start, len = 2})
 				i += 2
 			} else {
 				append_soa(&tl.tokens, Token{tag = .Invalid, start = start, len = 1})

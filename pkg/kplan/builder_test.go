@@ -138,3 +138,32 @@ func TestGoldenVectorParity(t *testing.T) {
 		t.Fatalf("golden hex mismatch:\n got=%s\nwant=%s", got, goldenHex)
 	}
 }
+
+func TestKQLv2PredicateOps(t *testing.T) {
+	raw, err := New().
+		Where(And(
+			And(Regex("body", "err|timeout"), NotRegex("body", "health")),
+			And(StartsWith("service", "auth-"), EndsWith("service", "-api")),
+		)).
+		Take(10).
+		Build()
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(raw[24:26]); got != 7 {
+		t.Fatalf("expected 7 exprs, got %d", got)
+	}
+	ops := []Op{
+		Op(raw[planHeaderSize+0*planExprSize]),
+		Op(raw[planHeaderSize+1*planExprSize]),
+		Op(raw[planHeaderSize+3*planExprSize]),
+		Op(raw[planHeaderSize+4*planExprSize]),
+	}
+	want := []Op{OpRegex, OpNotRegex, OpStartsWith, OpEndsWith}
+	for i := range want {
+		if ops[i] != want[i] {
+			t.Fatalf("expr[%d] op=%d want=%d", i, ops[i], want[i])
+		}
+	}
+}
+

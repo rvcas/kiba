@@ -42,6 +42,10 @@ class Op(IntEnum):
     CONTAINS = 10
     EXISTS = 11
     IN = 12
+    REGEX = 13
+    NOT_REGEX = 14
+    STARTS_WITH = 15
+    ENDS_WITH = 16
 
 
 class FieldKind(IntEnum):
@@ -156,6 +160,22 @@ def neq_str(field: str, val: str) -> Expr:
 
 def contains(field: str, sub: str) -> Expr:
     return Expr(op=Op.CONTAINS, field=field, fk=_classify_field(field), vt=ValType.STRING, str_val=sub)
+
+
+def regex(field: str, pattern: str) -> Expr:
+    return Expr(op=Op.REGEX, field=field, fk=_classify_field(field), vt=ValType.STRING, str_val=pattern)
+
+
+def not_regex(field: str, pattern: str) -> Expr:
+    return Expr(op=Op.NOT_REGEX, field=field, fk=_classify_field(field), vt=ValType.STRING, str_val=pattern)
+
+
+def starts_with(field: str, prefix: str) -> Expr:
+    return Expr(op=Op.STARTS_WITH, field=field, fk=_classify_field(field), vt=ValType.STRING, str_val=prefix)
+
+
+def ends_with(field: str, suffix: str) -> Expr:
+    return Expr(op=Op.ENDS_WITH, field=field, fk=_classify_field(field), vt=ValType.STRING, str_val=suffix)
 
 
 def eq_int(field: str, v: int) -> Expr:

@@ -33,6 +33,10 @@ export const Op = {
   Contains: 10,
   Exists: 11,
   In: 12,
+  Regex: 13,
+  NotRegex: 14,
+  StartsWith: 15,
+  EndsWith: 16,
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -170,6 +174,34 @@ export const contains = (field: string, sub: string): Expr => ({
   fk: classifyField(field),
   vt: ValType.String,
   strVal: sub,
+});
+export const regex = (field: string, pattern: string): Expr => ({
+  op: Op.Regex,
+  field,
+  fk: classifyField(field),
+  vt: ValType.String,
+  strVal: pattern,
+});
+export const notRegex = (field: string, pattern: string): Expr => ({
+  op: Op.NotRegex,
+  field,
+  fk: classifyField(field),
+  vt: ValType.String,
+  strVal: pattern,
+});
+export const startsWith = (field: string, prefix: string): Expr => ({
+  op: Op.StartsWith,
+  field,
+  fk: classifyField(field),
+  vt: ValType.String,
+  strVal: prefix,
+});
+export const endsWith = (field: string, suffix: string): Expr => ({
+  op: Op.EndsWith,
+  field,
+  fk: classifyField(field),
+  vt: ValType.String,
+  strVal: suffix,
 });
 export const eqInt = (field: string, v: number | bigint): Expr => ({
   op: Op.Eq,

@@ -6,6 +6,7 @@ import "core:math/bits"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import "core:text/regex"
 import "../batch"
 import "../shard"
 import "../storage"
@@ -458,17 +459,32 @@ bind_exprs_for_segment :: proc(p: ^Plan_View, r: ^storage.Segment_Reader, bound:
 									}
 								} else if Plan_Val_Type(e.val_type) == .String {
 									target := plan_lit_str(p, u32(e.c))
-									for di := 0; di < dcount; di += 1 {
-										m := cmp_str(op, string(dbytes[offsets[di]:offsets[di+1]]), target)
-										dm[di] = m
-										if m { any_match = true }
+									if op == .Regex || op == .Not_Regex {
+										rx, rerr := regex.create(target, {}, allocator)
+										if rerr == nil {
+											cap := regex.preallocate_capture(allocator)
+											for di := 0; di < dcount; di += 1 {
+												_, matched := regex.match(rx, string(dbytes[offsets[di]:offsets[di+1]]), &cap)
+												m := matched if op == .Regex else !matched
+												dm[di] = m
+												if m { any_match = true }
+											}
+											regex.destroy_capture(cap)
+											regex.destroy(rx, allocator)
+										}
+									} else {
+										for di := 0; di < dcount; di += 1 {
+											m := cmp_str(op, string(dbytes[offsets[di]:offsets[di+1]]), target)
+											dm[di] = m
+											if m { any_match = true }
+										}
 									}
 								}
 								be.dict_match = dm
-								if !any_match && op == .Contains {
+								if !any_match && (op == .Contains || op == .Regex || op == .Starts_With || op == .Ends_With) {
 									be.str_dict_missing = true
 								}
-							} else if op == .Contains {
+							} else if op == .Contains || op == .Regex || op == .Starts_With || op == .Ends_With {
 								be.str_dict_missing = true
 							}
 						}
@@ -517,7 +533,7 @@ can_prune_segment :: proc(p: ^Plan_View, bound: []Bound_Expr, expr_idx: int) -> 
 	if op == .And {
 		return can_prune_segment(p, bound, int(u32(e.a))) || can_prune_segment(p, bound, int(u32(e.b)))
 	}
-	if (op == .Eq || op == .Contains) && bound[expr_idx].str_dict_missing {
+	if (op == .Eq || op == .Contains || op == .Regex || op == .Starts_With || op == .Ends_With) && bound[expr_idx].str_dict_missing {
 		return true
 	}
 	return false
@@ -717,11 +733,23 @@ cmp_f64 :: #force_inline proc(op: Plan_Op, a, b: f64) -> bool {
 }
 
 @(private)
-cmp_str :: #force_inline proc(op: Plan_Op, a, b: string) -> bool {
+cmp_str :: proc(op: Plan_Op, a, b: string) -> bool {
 	#partial switch op {
-	case .Eq:       return a == b
-	case .Neq:      return a != b
-	case .Contains: return strings.contains(a, b)
+	case .Eq:          return a == b
+	case .Neq:         return a != b
+	case .Contains:    return strings.contains(a, b)
+	case .Starts_With: return strings.has_prefix(a, b)
+	case .Ends_With:   return strings.has_suffix(a, b)
+	case .Regex, .Not_Regex:
+		rx, err := regex.create(b, {})
+		if err != nil {
+			return false
+		}
+		defer regex.destroy(rx)
+		cap := regex.preallocate_capture()
+		defer regex.destroy_capture(cap)
+		_, ok := regex.match(rx, a, &cap)
+		return ok if op == .Regex else !ok
 	}
 	return false
 }
@@ -897,7 +925,7 @@ eval_expr_mask :: proc(
 		}
 		return
 
-	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains, .Exists, .In:
+	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains, .Exists, .In, .Regex, .Not_Regex, .Starts_With, .Ends_With:
 		mask_clear(out_mask)
 		fk := Field_Kind(e.field_kind)
 		be := bound[expr_idx]
@@ -1132,7 +1160,7 @@ eval_expr_on_batch_row :: proc(p: ^Plan_View, b: ^batch.Event_Batch, row: int, e
 		return eval_expr_on_batch_row(p, b, row, int(u32(e.a))) || eval_expr_on_batch_row(p, b, row, int(u32(e.b)))
 	case .Not:
 		return !eval_expr_on_batch_row(p, b, row, int(u32(e.a)))
-	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains, .Exists, .In:
+	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains, .Exists, .In, .Regex, .Not_Regex, .Starts_With, .Ends_With:
 		vt := Plan_Val_Type(e.val_type)
 		switch Field_Kind(e.field_kind) {
 		case .Env_Ts:

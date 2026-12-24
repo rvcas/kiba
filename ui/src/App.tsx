@@ -1,4 +1,4 @@
-import { Activity, GitBranch, Moon, Server, Sparkles, Sun, Terminal } from 'lucide-react';
+import { Activity, GitBranch, Moon, Radio, Server, Sparkles, Sun, Terminal } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { CommandPalette, type PaletteAction } from './components/CommandPalette';
@@ -9,9 +9,10 @@ import { type TimeWindow, type UIStatusResponse, escapeKqlString, fetchUIStatus,
 import { seedDemoTraffic } from './lib/seed';
 import { ClusterView } from './views/ClusterView';
 import { ExplorerView, KQL_PRESETS } from './views/ExplorerView';
+import { TailView } from './views/TailView';
 import { TracesView } from './views/TracesView';
 
-type ViewMode = 'explorer' | 'traces' | 'cluster';
+type ViewMode = 'explorer' | 'traces' | 'tail' | 'cluster';
 type RefreshRate = 'off' | '5s' | '15s';
 type ThemeMode = 'dark' | 'light';
 
@@ -25,6 +26,7 @@ interface ToastItem {
 const VIEW_TABS: readonly TabOption<ViewMode>[] = [
     { value: 'explorer', label: 'Explorer', icon: <Terminal size={13} /> },
     { value: 'traces', label: 'Traces', icon: <GitBranch size={13} /> },
+    { value: 'tail', label: 'Live Tail', icon: <Radio size={13} /> },
     { value: 'cluster', label: 'Cluster', icon: <Server size={13} /> },
 ];
 
@@ -139,6 +141,13 @@ export function App() {
         [timeWindow],
     );
 
+    const handleFilterSpan = useCallback((spanId: string) => {
+        const escaped = escapeKqlString(spanId);
+        setDsl(`@all | span_id == "${escaped}" | sort(ts, desc) | take(100)`);
+        setView('explorer');
+        setRefreshNonce((n) => n + 1);
+    }, []);
+
     const handleSeedDemo = useCallback(async () => {
         if (seeding || isReadonly) return;
         setSeeding(true);
@@ -167,6 +176,13 @@ export function App() {
                 label: 'Distributed Trace Waterfall',
                 hint: 'Traces',
                 run: () => setView('traces'),
+            },
+            {
+                id: 'v-tail',
+                group: 'View',
+                label: 'Live Tail SSE Stream',
+                hint: 'Live Tail',
+                run: () => setView('tail'),
             },
             {
                 id: 'v-cl',
@@ -328,10 +344,12 @@ export function App() {
                         refreshNonce={refreshNonce}
                         readonly={isReadonly}
                         onExploreService={handleExploreService}
+                        onFilterSpan={handleFilterSpan}
                         onSeedDemo={() => void handleSeedDemo()}
                         seeding={seeding}
                     />
                 )}
+                {view === 'tail' && <TailView onOpenTrace={handleOpenTrace} onFilterSpan={handleFilterSpan} />}
                 {view === 'cluster' && <ClusterView status={status} onRefresh={loadStatus} onNotify={notify} />}
             </main>
 

@@ -35,6 +35,7 @@ Wire_Op :: enum u8 {
 	Prune_Vbuckets      = 0x09,
 	Vbucket_Digests     = 0x0A,
 	Tier_Cold           = 0x0B,
+	List_Fields         = 0x0C,
 
 	Pong                = 0x81,
 	Ingest_Ack          = 0x82,
@@ -46,6 +47,7 @@ Wire_Op :: enum u8 {
 	Prune_Ack           = 0x88,
 	Vbucket_Digests_Ack = 0x89,
 	Tier_Cold_Ack       = 0x8A,
+	Fields_Ack          = 0x8B,
 	Error               = 0xFF,
 }
 
@@ -562,7 +564,17 @@ handle_connection :: proc(t: ^thread.Thread) {
 				if !send_frame(client, .Tier_Cold_Ack, ack[:]) { return }
 			}
 
-		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Vbucket_Digests_Ack, .Tier_Cold_Ack, .Error:
+		case .List_Fields:
+			sync.rw_mutex_shared_lock(&srv.rw)
+			shard.shard_list_fields(srv.sh, &resp_buf)
+			sync.rw_mutex_shared_unlock(&srv.rw)
+			if len(resp_buf) > MAX_FRAME_BYTES {
+				if !send_error(client, "fields payload exceeds max frame size") { return }
+			} else {
+				if !send_frame(client, .Fields_Ack, resp_buf[:]) { return }
+			}
+
+		case .Pong, .Ingest_Ack, .Ok, .Compact_Ack, .Query_Result, .Vbucket_Counts_Ack, .Export_Ack, .Prune_Ack, .Vbucket_Digests_Ack, .Tier_Cold_Ack, .Fields_Ack, .Error:
 			if !send_error(client, "unexpected response opcode from client") { return }
 
 		case:

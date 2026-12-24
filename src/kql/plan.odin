@@ -6,6 +6,7 @@ import "core:mem"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:text/regex"
 import "../batch"
 
 KPLN_MAGIC :: [4]u8{'K', 'P', 'L', 'N'}
@@ -20,18 +21,22 @@ Result_Mode :: enum u8 {
 }
 
 Plan_Op :: enum u8 {
-	And      = 1,
-	Or       = 2,
-	Not      = 3,
-	Eq       = 4,
-	Neq      = 5,
-	Lt       = 6,
-	Lte      = 7,
-	Gt       = 8,
-	Gte      = 9,
-	Contains = 10, // ~= substring match
-	Exists   = 11,
-	In       = 12,
+	And         = 1,
+	Or          = 2,
+	Not         = 3,
+	Eq          = 4,
+	Neq         = 5,
+	Lt          = 6,
+	Lte         = 7,
+	Gt          = 8,
+	Gte         = 9,
+	Contains    = 10, // ~= substring match
+	Exists      = 11,
+	In          = 12,
+	Regex       = 13, // =~ regex match
+	Not_Regex   = 14, // !~ regex not-match
+	Starts_With = 15, // starts_with prefix match
+	Ends_With   = 16, // ends_with suffix match
 }
 
 Field_Kind :: enum u8 {
@@ -295,7 +300,7 @@ plan_open :: proc(raw: []u8) -> (p: Plan_View, ok: bool) {
 	pool_len := len(p.pool)
 	max_d: u8 = 0
 	for e, idx in p.exprs {
-		if e.op < u8(Plan_Op.And) || e.op > u8(Plan_Op.In) {
+		if e.op < u8(Plan_Op.And) || e.op > u8(Plan_Op.Ends_With) {
 			return {}, false
 		}
 		op := Plan_Op(e.op)
@@ -336,6 +341,21 @@ plan_open :: proc(raw: []u8) -> (p: Plan_View, ok: bool) {
 			   !validate_pool_slice(pool_len, u32(e.a), u32(e.b)) ||
 			   !validate_lit_at(p.pool, Plan_Val_Type(e.val_type), u32(e.c)) {
 				return {}, false
+			}
+			depths[idx] = 1
+		case .Regex, .Not_Regex, .Starts_With, .Ends_With:
+			if !valid_field_kind(e.field_kind) || Plan_Val_Type(e.val_type) != .String ||
+			   !validate_pool_slice(pool_len, u32(e.a), u32(e.b)) ||
+			   !validate_lit_at(p.pool, .String, u32(e.c)) {
+				return {}, false
+			}
+			if op == .Regex || op == .Not_Regex {
+				pat := plan_lit_str(&p, u32(e.c))
+				rx, rerr := regex.create(pat, {})
+				if rerr != nil {
+					return {}, false
+				}
+				regex.destroy(rx)
 			}
 			depths[idx] = 1
 		}
@@ -702,13 +722,17 @@ compile_expr :: proc(c: ^Compiler, node_idx: Node_Idx) -> i32 {
 
 		pop: Plan_Op
 		#partial switch c.ast.tokens.tokens.tag[op_tok] {
-		case .Eq:      pop = .Eq
-		case .Neq:     pop = .Neq
-		case .Lt:      pop = .Lt
-		case .Lte:     pop = .Lte
-		case .Gt:      pop = .Gt
-		case .Gte:     pop = .Gte
-		case .TildeEq: pop = .Contains
+		case .Eq:             pop = .Eq
+		case .Neq:            pop = .Neq
+		case .Lt:             pop = .Lt
+		case .Lte:            pop = .Lte
+		case .Gt:             pop = .Gt
+		case .Gte:            pop = .Gte
+		case .TildeEq:        pop = .Contains
+		case .EqTilde:        pop = .Regex
+		case .BangTilde:      pop = .Not_Regex
+		case .Kw_Starts_With: pop = .Starts_With
+		case .Kw_Ends_With:   pop = .Ends_With
 		case:
 			c_err(c, "unsupported comparison operator")
 			return -1
@@ -717,6 +741,20 @@ compile_expr :: proc(c: ^Compiler, node_idx: Node_Idx) -> i32 {
 		vtype, lit_off, vok := compile_literal(c, fk, val_node)
 		if !vok {
 			return -1
+		}
+		if (pop == .Regex || pop == .Not_Regex || pop == .Starts_With || pop == .Ends_With) && vtype != .String {
+			c_err(c, "=~, !~, starts_with, and ends_with require a string literal")
+			return -1
+		}
+		if pop == .Regex || pop == .Not_Regex {
+			slen := int(intrinsics.unaligned_load((^u32le)(mem.ptr_offset(raw_data(c.pool), int(lit_off)))))
+			pat := string(c.pool[int(lit_off)+4 : int(lit_off)+4+slen])
+			rx, rerr := regex.create(pat, {}, c.allocator)
+			if rerr != nil {
+				c_err(c, "invalid regex pattern")
+				return -1
+			}
+			regex.destroy(rx, c.allocator)
 		}
 
 		return c_push_expr(c, Plan_Expr{
@@ -1343,15 +1381,19 @@ format_expr :: proc(b: ^strings.Builder, p: ^Plan_View, idx: int) {
 		fmt.sbprintf(b, "exists(%s)", plan_pool_str(p, u32(e.a), u32(e.b)))
 	case .In:
 		fmt.sbprintf(b, "%s in [...]", plan_pool_str(p, u32(e.a), u32(e.b)))
-	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains:
+	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .Contains, .Regex, .Not_Regex, .Starts_With, .Ends_With:
 		op_str := "=="
 		#partial switch op {
-		case .Neq:      op_str = "!="
-		case .Lt:       op_str = "<"
-		case .Lte:      op_str = "<="
-		case .Gt:       op_str = ">"
-		case .Gte:      op_str = ">="
-		case .Contains: op_str = "~="
+		case .Neq:         op_str = "!="
+		case .Lt:          op_str = "<"
+		case .Lte:         op_str = "<="
+		case .Gt:          op_str = ">"
+		case .Gte:         op_str = ">="
+		case .Contains:    op_str = "~="
+		case .Regex:       op_str = "=~"
+		case .Not_Regex:   op_str = "!~"
+		case .Starts_With: op_str = "starts_with"
+		case .Ends_With:   op_str = "ends_with"
 		}
 		fmt.sbprintf(b, "%s %s ", plan_pool_str(p, u32(e.a), u32(e.b)), op_str)
 		switch Plan_Val_Type(e.val_type) {

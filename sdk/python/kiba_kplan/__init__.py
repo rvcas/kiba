@@ -11,6 +11,7 @@ from .builder import (
     ValType,
     and_,
     contains,
+    ends_with,
     eq_bool,
     eq_int,
     eq_span,
@@ -24,7 +25,10 @@ from .builder import (
     lte_int,
     neq_str,
     not_,
+    not_regex,
     or_,
+    regex,
+    starts_with,
 )
 from .client import KibaClient
 
@@ -47,6 +51,10 @@ __all__ = [
     "eq_str",
     "neq_str",
     "contains",
+    "regex",
+    "not_regex",
+    "starts_with",
+    "ends_with",
     "eq_int",
     "gt_int",
     "gte_int",

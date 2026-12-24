@@ -462,7 +462,7 @@ parse_comparison :: proc(p: ^Parser) -> Node_Idx {
 
 	op_tag := p_tag(p)
 	#partial switch op_tag {
-	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .TildeEq:
+	case .Eq, .Neq, .Lt, .Lte, .Gt, .Gte, .TildeEq, .EqTilde, .BangTilde, .Kw_Starts_With, .Kw_Ends_With:
 		op_tok := p_advance(p)
 		rhs := parse_value(p)
 		if p.ast.has_error {
@@ -471,7 +471,7 @@ parse_comparison :: proc(p: ^Parser) -> Node_Idx {
 		extra := ast_add_extra3(p.ast, u32(ftok), u32(op_tok), u32(rhs))
 		return ast_add_node(p.ast, .Expr_Cmp, extra, 0)
 	case:
-		p_error(p, "expected comparison operator (==, !=, <, <=, >, >=, ~=, or in)")
+		p_error(p, "expected comparison operator (==, !=, <, <=, >, >=, ~=, =~, !~, starts_with, ends_with, or in)")
 		return NODE_NONE
 	}
 }

@@ -24,7 +24,7 @@
             border: 1px solid var(--color-rule);
             border-radius: var(--radius-lg);
             background: var(--color-surface);
-            overflow: hidden;
+            overflow: visible;
             transition: border-color 120ms ease-out;
 
             &:focus-within {
@@ -38,6 +38,7 @@
                 font-family: var(--font-mono);
                 font-size: 13px;
                 line-height: 1.55;
+                border-radius: var(--radius-lg);
             }
 
             .cm-content {
@@ -68,7 +69,8 @@
             gap: calc(var(--spacing) * 2);
         }
 
-        [data-slot='presets'] {
+        [data-slot='presets'],
+        [data-slot='fields-strip'] {
             display: flex;
             align-items: center;
             flex-wrap: wrap;
@@ -114,6 +116,125 @@
                 color: var(--color-accent);
                 background: var(--color-accent-soft);
             }
+        }
+
+        [data-slot='field-chip'] {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 2px 8px;
+            border: 1px dashed var(--color-rule);
+            border-radius: var(--radius-md);
+            background: var(--color-canvas);
+            color: var(--color-ink-muted);
+            font-family: var(--font-mono);
+            font-size: 11px;
+            cursor: pointer;
+            transition:
+                border-color 120ms ease-out,
+                color 120ms ease-out,
+                background-color 120ms ease-out;
+
+            &:hover {
+                border-color: var(--color-cyan);
+                color: var(--color-ink);
+                background: var(--color-cyan-soft);
+            }
+        }
+
+        [data-slot='field-type'] {
+            font-size: 10px;
+            color: var(--color-cyan);
+            opacity: 0.85;
+        }
+
+        [data-slot='tail-controls'] {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: calc(var(--spacing) * 2);
+        }
+
+        [data-slot='tail-input'] {
+            height: 30px;
+            padding: 0 10px;
+            border: 1px solid var(--color-rule);
+            border-radius: var(--radius-md);
+            background: var(--color-surface);
+            color: var(--color-ink);
+            font-family: var(--font-mono);
+            font-size: 12px;
+            outline: none;
+            min-width: 110px;
+
+            &:focus {
+                border-color: var(--color-accent);
+                box-shadow: 0 0 0 2px var(--color-accent-soft);
+            }
+        }
+    }
+
+    [data-component='tail-status'] {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 30px;
+        padding: 0 10px;
+        border-radius: calc(infinity * 1px);
+        border: 1px solid var(--color-rule);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+
+        &[data-state='live'] {
+            color: var(--color-accent);
+            border-color: color-mix(in oklch, var(--color-accent) 50%, var(--color-rule));
+            background: var(--color-accent-soft);
+        }
+
+        &[data-state='paused'] {
+            color: var(--color-amber);
+            border-color: color-mix(in oklch, var(--color-amber) 50%, var(--color-rule));
+            background: var(--color-amber-soft);
+        }
+
+        &[data-state='reconnecting'] {
+            color: var(--color-crimson);
+            border-color: color-mix(in oklch, var(--color-crimson) 50%, var(--color-rule));
+            background: var(--color-crimson-soft);
+        }
+    }
+
+    .cm-tooltip-autocomplete {
+        border: 1px solid var(--color-rule-strong) !important;
+        border-radius: var(--radius-md) !important;
+        background: var(--color-surface-raised) !important;
+        box-shadow: var(--shadow-lift) !important;
+        font-family: var(--font-mono) !important;
+        font-size: 12px !important;
+        overflow: hidden;
+        z-index: 60 !important;
+
+        ul li {
+            padding: 4px 10px !important;
+            color: var(--color-ink) !important;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        ul li[aria-selected] {
+            background: var(--color-accent-soft) !important;
+            color: var(--color-accent) !important;
+        }
+
+        .cm-completionDetail {
+            color: var(--color-ink-faint) !important;
+            font-style: normal !important;
+            font-size: 11px !important;
         }
     }
 

@@ -2,16 +2,18 @@ import { Play, Sparkles } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { KqlEditor } from '../components/KqlEditor';
-import { type BucketPoint, TimeSeriesChart } from '../components/TimeSeriesChart';
+import { type BucketPoint, type MultiSeriesData, TimeSeriesChart } from '../components/TimeSeriesChart';
 import { Sheet } from '../components/ui/Sheet';
 import {
     type EventRow,
+    type FieldSummary,
     type QueryResponse,
     type TimeWindow,
     bucketForWindow,
     escapeKqlString,
     extractFilterClause,
     extractRawWindow,
+    fetchFields,
     formatDateTime,
     formatDurationMs,
     formatNumber,
@@ -40,6 +42,16 @@ export const KQL_PRESETS: readonly QueryPreset[] = [
         id: 'svc-latency',
         label: 'Service P99 & Errors',
         dsl: '@15m | kind == span | by(service) -> count(), rate(sev >= error), avg(latency_ms), p99(latency_ms) | top(20, count)',
+    },
+    {
+        id: 'svc-timeseries',
+        label: 'Multi-Series P99',
+        dsl: '@15m | by(service, 30s) -> p99(latency_ms)',
+    },
+    {
+        id: 'regex-errors',
+        label: 'Regex =~ Errors',
+        dsl: '@15m | body =~ "timeout|refused|50[0-9]" | sort(ts, desc) | take(100)',
     },
     {
         id: 'errors',
@@ -89,6 +101,7 @@ export function ExplorerView({
     const [error, setError] = useState<string | null>(null);
     const [running, setRunning] = useState<boolean>(false);
     const [chartPoints, setChartPoints] = useState<BucketPoint[]>([]);
+    const [fields, setFields] = useState<FieldSummary[]>([]);
     const [selectedRow, setSelectedRow] = useState<EventRow | null>(null);
     const abortRef = useRef<AbortController | null>(null);
     const reqSeqRef = useRef<number>(0);
@@ -98,6 +111,16 @@ export function ExplorerView({
             abortRef.current?.abort();
         };
     }, []);
+
+    useEffect(() => {
+        const ctrl = new AbortController();
+        void fetchFields(ctrl.signal)
+            .then((list) => setFields(list))
+            .catch(() => {
+                // Non-fatal: autocomplete still offers static KQL keywords/ops.
+            });
+        return () => ctrl.abort();
+    }, [refreshNonce]);
 
     const execute = useCallback(
         async (queryText: string) => {
@@ -198,6 +221,93 @@ export function ExplorerView({
         void execute(next);
     };
 
+    const handleBrushRange = useCallback(
+        (startNs: number, endNs: number) => {
+            const win = `@[${startNs}..${endNs}]`;
+            const trimmed = dsl.trim();
+            const next = /^@(?:\[[^\]]*\]|[0-9a-zA-Z_]+)/.test(trimmed)
+                ? trimmed.replace(/^@(?:\[[^\]]*\]|[0-9a-zA-Z_]+)/, win)
+                : `${win} | ${trimmed}`;
+            onDslChange(next);
+            void execute(next);
+        },
+        [dsl, onDslChange, execute],
+    );
+
+    const handleInsertField = (name: string) => {
+        const meta = fields.find((f) => f.name === name);
+        const sample = meta?.samples?.[0];
+        const pred =
+            sample !== undefined
+                ? `${name} == "${escapeKqlString(sample)}"`
+                : meta?.types.includes('int64') || meta?.types.includes('float64')
+                  ? `${name} > 0`
+                  : `exists(${name})`;
+        const win = extractRawWindow(dsl) ?? timeWindow;
+        const next = `${win} | ${pred} | sort(ts, desc) | take(100)`;
+        onDslChange(next);
+        void execute(next);
+    };
+
+    const multiSeriesData = useMemo<MultiSeriesData | null>(() => {
+        if (!result?.agg_rows?.length || !result.group_headers || result.group_headers.length !== 2) {
+            return null;
+        }
+        const g0 = result.group_headers[0]!.toLowerCase();
+        const g1 = result.group_headers[1]!.toLowerCase();
+        const bucketIdx = g0 === 'bucket_ns' ? 0 : g1 === 'bucket_ns' ? 1 : -1;
+        if (bucketIdx < 0) return null;
+        const dimIdx = bucketIdx === 0 ? 1 : 0;
+        const dimName = result.group_headers[dimIdx]!;
+        const metricLabel = result.agg_headers?.[0] ?? 'value';
+
+        const bucketSet = new Set<number>();
+        const totals = new Map<string, number>();
+        const matrix = new Map<string, Map<number, number>>();
+
+        for (const row of result.agg_rows) {
+            const rawB = row.group_keys?.[bucketIdx];
+            const dimVal = row.group_keys?.[dimIdx] || 'unknown';
+            if (!rawB) continue;
+            const tsNS = Number(rawB);
+            if (!Number.isFinite(tsNS) || tsNS <= 0) continue;
+            const tsSec = Math.floor(tsNS / 1e9);
+            const val = row.values[0] ?? row.row_count ?? 0;
+            bucketSet.add(tsSec);
+            totals.set(dimVal, (totals.get(dimVal) ?? 0) + val);
+            let m = matrix.get(dimVal);
+            if (!m) {
+                m = new Map<number, number>();
+                matrix.set(dimVal, m);
+            }
+            m.set(tsSec, val);
+        }
+
+        const xs = Array.from(bucketSet).sort((a, b) => a - b);
+        if (xs.length === 0) return null;
+
+        const topDims = Array.from(totals.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 8)
+            .map(([label]) => label);
+
+        return {
+            title: `${metricLabel} by ${dimName} (top ${topDims.length})`,
+            metricLabel,
+            xs,
+            series: topDims.map((label) => {
+                const m = matrix.get(label);
+                return {
+                    label,
+                    values: xs.map((x) => {
+                        const v = m?.get(x);
+                        return v !== undefined && Number.isFinite(v) ? v : null;
+                    }),
+                };
+            }),
+        };
+    }, [result]);
+
     const prunedPct = useMemo(() => {
         if (!result) return null;
         const total = result.stats.granules_total;
@@ -224,7 +334,7 @@ export function ExplorerView({
         <div data-component="explorer">
             <div data-component="query-bar">
                 <div data-slot="editor-row">
-                    <KqlEditor value={dsl} onChange={onDslChange} onSubmit={() => void execute(dsl)} />
+                    <KqlEditor value={dsl} onChange={onDslChange} onSubmit={() => void execute(dsl)} fields={fields} />
                     <div data-slot="run-stack">
                         <button
                             type="button"
@@ -255,6 +365,23 @@ export function ExplorerView({
                         );
                     })}
                 </div>
+                {fields.length > 0 && (
+                    <div data-slot="fields-strip">
+                        <span data-slot="preset-label">Fields</span>
+                        {fields.slice(0, 14).map((f) => (
+                            <button
+                                key={f.name}
+                                type="button"
+                                data-slot="field-chip"
+                                title={`${f.name} (${f.types.join(', ')}) · ${f.doc_count.toLocaleString()} docs`}
+                                onClick={() => handleInsertField(f.name)}
+                            >
+                                <span>{f.name}</span>
+                                <span data-slot="field-type">{f.types[0] ?? 'attr'}</span>
+                            </button>
+                        ))}
+                    </div>
+                )}
             </div>
 
             <div data-component="telemetry-strip">
@@ -301,7 +428,12 @@ export function ExplorerView({
                 )}
             </div>
 
-            <TimeSeriesChart points={chartPoints} themeKey={themeKey} />
+            <TimeSeriesChart
+                points={chartPoints}
+                multiSeries={multiSeriesData}
+                themeKey={themeKey}
+                onBrushRange={handleBrushRange}
+            />
 
             <section data-component="results-section">
                 <div data-slot="head">
@@ -575,7 +707,19 @@ export function ExplorerView({
                                     {selectedRow.span_id && (
                                         <tr>
                                             <th>span_id</th>
-                                            <td>{selectedRow.span_id}</td>
+                                            <td>
+                                                <button
+                                                    type="button"
+                                                    data-slot="filter-link"
+                                                    onClick={() => {
+                                                        const sid = selectedRow.span_id;
+                                                        setSelectedRow(null);
+                                                        if (sid) handleDrillDown('span_id', sid);
+                                                    }}
+                                                >
+                                                    {selectedRow.span_id}
+                                                </button>
+                                            </td>
                                         </tr>
                                     )}
                                 </tbody>

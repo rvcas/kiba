@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   and,
   contains,
+  endsWith,
   eqBool,
   eqStr,
   eqTrace,
@@ -12,8 +13,12 @@ import {
   KibaClient,
   KPlanBuilder,
   not,
+  notRegex,
+  Op,
   exists,
   or,
+  regex,
+  startsWith,
 } from "../src/index.ts";
 
 // Generated directly from Go pkg/kplan.New()...Build()
@@ -104,3 +109,22 @@ test("KibaClient queryPlan round-trip", async () => {
     srv.close();
   }
 });
+
+test("KQL v2 predicate ops encoding", () => {
+  const raw = new KPlanBuilder()
+    .where(
+      and(
+        and(regex("body", "err|timeout"), notRegex("body", "health")),
+        and(startsWith("service", "auth-"), endsWith("service", "-api")),
+      ),
+    )
+    .take(10)
+    .build();
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  assert.equal(dv.getUint16(24, true), 7);
+  assert.deepEqual(
+    [raw[40 + 0 * 16], raw[40 + 1 * 16], raw[40 + 3 * 16], raw[40 + 4 * 16]],
+    [Op.Regex, Op.NotRegex, Op.StartsWith, Op.EndsWith],
+  );
+});
+

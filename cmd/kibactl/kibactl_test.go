@@ -20,6 +20,11 @@ func TestKibactlCommands(t *testing.T) {
 			_, _ = w.Write([]byte(`{"mode":"aggregate","matched_rows":42,"columns":["service","count"],"rows":[{"service":"checkout","count":42}],"stats":{"segments_scanned":2,"granules_scanned":4,"granules_pruned":8,"elapsed_ns":1500000}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/ui/status":
 			_, _ = w.Write([]byte(`{"status":"ok","readonly":false,"replication_factor":2,"shards":[{"index":0,"addr":"127.0.0.1:9100","healthy":true,"rtt_ms":0.42,"segments":3,"rows":1000,"bytes":40960,"error":""}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/fields":
+			_, _ = w.Write([]byte(`{"fields":[{"name":"service","types":["string"],"segment_count":2,"doc_count":100,"samples":["auth-api","billing-api"]}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tail":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(": connected\n\nevent: kiba\ndata: {\"timestamp_ns\":1735000000000000000,\"kind\":\"log\",\"severity\":17,\"service\":\"auth-api\",\"body\":\"timeout\"}\n\n"))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/ingest":
 			buf := new(bytes.Buffer)
 			_, _ = buf.ReadFrom(r.Body)
@@ -67,6 +72,22 @@ func TestKibactlCommands(t *testing.T) {
 	}
 	if !strings.Contains(out, "rf=2") || !strings.Contains(out, "127.0.0.1:9100") {
 		t.Fatalf("unexpected status output: %s", out)
+	}
+
+	out, err = run("", "fields")
+	if err != nil {
+		t.Fatalf("fields: %v", err)
+	}
+	if !strings.Contains(out, "service") || !strings.Contains(out, "auth-api") {
+		t.Fatalf("unexpected fields output: %s", out)
+	}
+
+	out, err = run("", "tail", "--service", "auth-api", "--min-sev", "17")
+	if err != nil {
+		t.Fatalf("tail: %v", err)
+	}
+	if !strings.Contains(out, "auth-api") || !strings.Contains(out, "timeout") {
+		t.Fatalf("unexpected tail output: %s", out)
 	}
 
 	out, err = run(`{"kind":"log","attrs":{"service":"api"}}`+"\n", "ingest", "-")

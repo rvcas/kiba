@@ -43,9 +43,13 @@ const (
 	OpLte      Op = 7
 	OpGt       Op = 8
 	OpGte      Op = 9
-	OpContains Op = 10
-	OpExists   Op = 11
-	OpIn       Op = 12
+	OpContains   Op = 10
+	OpExists     Op = 11
+	OpIn         Op = 12
+	OpRegex      Op = 13
+	OpNotRegex   Op = 14
+	OpStartsWith Op = 15
+	OpEndsWith   Op = 16
 )
 
 type FieldKind uint8
@@ -138,6 +142,10 @@ func Exists(field string) *Expr         { return &Expr{op: OpExists, field: fiel
 func EqStr(field, val string) *Expr     { return &Expr{op: OpEq, field: field, fk: classifyField(field), vt: ValString, strVal: val} }
 func NeqStr(field, val string) *Expr    { return &Expr{op: OpNeq, field: field, fk: classifyField(field), vt: ValString, strVal: val} }
 func Contains(field, sub string) *Expr  { return &Expr{op: OpContains, field: field, fk: classifyField(field), vt: ValString, strVal: sub} }
+func Regex(field, pat string) *Expr     { return &Expr{op: OpRegex, field: field, fk: classifyField(field), vt: ValString, strVal: pat} }
+func NotRegex(field, pat string) *Expr  { return &Expr{op: OpNotRegex, field: field, fk: classifyField(field), vt: ValString, strVal: pat} }
+func StartsWith(field, pre string) *Expr { return &Expr{op: OpStartsWith, field: field, fk: classifyField(field), vt: ValString, strVal: pre} }
+func EndsWith(field, suf string) *Expr  { return &Expr{op: OpEndsWith, field: field, fk: classifyField(field), vt: ValString, strVal: suf} }
 func EqInt(field string, v int64) *Expr { return &Expr{op: OpEq, field: field, fk: classifyField(field), vt: ValInt64, intVal: v} }
 func GtInt(field string, v int64) *Expr { return &Expr{op: OpGt, field: field, fk: classifyField(field), vt: ValInt64, intVal: v} }
 func GteInt(field string, v int64) *Expr {

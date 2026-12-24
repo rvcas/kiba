@@ -46,6 +46,7 @@ const (
 	OpPruneVBuckets  Op = 0x09
 	OpVBucketDigests Op = 0x0A
 	OpTierCold       Op = 0x0B
+	OpListFields     Op = 0x0C
 
 	OpPong              Op = 0x81
 	OpIngestAck         Op = 0x82
@@ -57,6 +58,7 @@ const (
 	OpPruneAck          Op = 0x88
 	OpVBucketDigestsAck Op = 0x89
 	OpTierColdAck       Op = 0x8A
+	OpFieldsAck         Op = 0x8B
 	OpError             Op = 0xFF
 )
 
@@ -435,7 +437,7 @@ func (c *ShardClient) releaseConn(conn net.Conn) {
 
 func isIdempotentOp(op Op) bool {
 	switch op {
-	case OpPing, OpQueryPlan, OpQueryDSL, OpVBucketCounts, OpVBucketDigests, OpExportVBuckets, OpFlush, OpCompact:
+	case OpPing, OpQueryPlan, OpQueryDSL, OpVBucketCounts, OpVBucketDigests, OpExportVBuckets, OpListFields, OpFlush, OpCompact:
 		return true
 	default:
 		// Never retry OpIngestBatch or OpPruneVBuckets after writing.
@@ -706,6 +708,103 @@ func (c *ShardClient) TierCold(olderThanNS int64, forceAll bool) (TierColdResult
 		Segments: binary.LittleEndian.Uint32(body[0:4]),
 		Bytes:    binary.LittleEndian.Uint64(body[4:12]),
 	}, nil
+}
+
+// FieldSummary describes an observed field harvested read-only from segments and hot memtable.
+type FieldSummary struct {
+	Name         string   `json:"name"`
+	TypeMask     uint8    `json:"type_mask"`
+	Types        []string `json:"types"`
+	SegmentCount uint32   `json:"segment_count"`
+	DocCount     uint64   `json:"doc_count"`
+	Samples      []string `json:"samples,omitempty"`
+}
+
+// FieldTypesFromMask decodes the engine's observed field type bitmask into human-readable labels.
+func FieldTypesFromMask(mask uint8) []string {
+	var out []string
+	if mask&(1<<4) != 0 {
+		out = append(out, "envelope")
+	}
+	if mask&(1<<3) != 0 {
+		out = append(out, "string")
+	}
+	if mask&(1<<1) != 0 {
+		out = append(out, "int64")
+	}
+	if mask&(1<<2) != 0 {
+		out = append(out, "float64")
+	}
+	if mask&(1<<0) != 0 {
+		out = append(out, "bool")
+	}
+	return out
+}
+
+// ListFields requests observed-field metadata (promoted columns, envelopes, and hot memtable sample)
+// from one Odin shard node.
+func (c *ShardClient) ListFields() ([]FieldSummary, error) {
+	op, _, body, err := c.roundTripFull(OpListFields, 0, nil, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if op != OpFieldsAck {
+		return nil, fmt.Errorf("unexpected opcode 0x%02x for LIST_FIELDS", op)
+	}
+	r := &byteReader{b: body}
+	count, err := r.u32()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FieldSummary, 0, count)
+	for i := uint32(0); i < count; i++ {
+		nlen, err := r.u16()
+		if err != nil {
+			return nil, err
+		}
+		nb, err := r.bytes(int(nlen))
+		if err != nil {
+			return nil, err
+		}
+		tb, err := r.bytes(1)
+		if err != nil {
+			return nil, err
+		}
+		segCnt, err := r.u32()
+		if err != nil {
+			return nil, err
+		}
+		docCnt, err := r.u64()
+		if err != nil {
+			return nil, err
+		}
+		scnt, err := r.u16()
+		if err != nil {
+			return nil, err
+		}
+		samples := make([]string, 0, scnt)
+		for j := uint16(0); j < scnt; j++ {
+			vlen, err := r.u16()
+			if err != nil {
+				return nil, err
+			}
+			vb, err := r.bytes(int(vlen))
+			if err != nil {
+				return nil, err
+			}
+			samples = append(samples, string(vb))
+		}
+		tmask := tb[0]
+		out = append(out, FieldSummary{
+			Name:         string(nb),
+			TypeMask:     tmask,
+			Types:        FieldTypesFromMask(tmask),
+			SegmentCount: segCnt,
+			DocCount:     docCnt,
+			Samples:      samples,
+		})
+	}
+	return out, nil
 }
 
 // VBucketCounts returns per-vbucket [0..64) row counts stored on this shard.

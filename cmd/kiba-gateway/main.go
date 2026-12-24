@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/rvcas/kiba/internal/metrics"
 	"github.com/rvcas/kiba/internal/otlp"
 	"github.com/rvcas/kiba/internal/shard"
+	"github.com/rvcas/kiba/internal/tail"
 	"github.com/rvcas/kiba/internal/ui"
 	"github.com/rvcas/kiba/internal/wire"
 )
@@ -36,6 +38,7 @@ type gatewayConfig struct {
 	uiReadonly         bool
 	adminToken         string
 	disablePublicAdmin bool
+	tailHub            *tail.Hub
 }
 
 type jsonEvent struct {
@@ -391,6 +394,7 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 			return
 		}
 		reg.RecordIngest("kiba", res.TotalWritten, nil)
+		cfg.tailHub.Publish(wireEvents)
 		writeJSON(w, http.StatusOK, res)
 	})
 
@@ -426,6 +430,7 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 					return
 				}
 				reg.RecordIngest(protocol, res.TotalWritten, nil)
+				cfg.tailHub.Publish(events)
 			}
 			if isProto {
 				// Empty Export*ServiceResponse protobuf message (0 bytes = full success).
@@ -561,6 +566,87 @@ func newHTTPHandlerWithConfig(coord *cluster.Coordinator, reg *metrics.Registry,
 		})
 	})
 
+	// GET /v1/fields returns read-only observed-field metadata harvested from segments and memtable.
+	mux.HandleFunc("GET /v1/fields", func(w http.ResponseWriter, _ *http.Request) {
+		fields, err := coord.Fields()
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		if fields == nil {
+			fields = []wire.FieldSummary{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"fields": fields})
+	})
+
+	// GET /v1/tail streams newly ingested events in real time via Server-Sent Events (SSE).
+	mux.HandleFunc("GET /v1/tail", func(w http.ResponseWriter, r *http.Request) {
+		if cfg.tailHub == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "live tail is not enabled"})
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+			return
+		}
+		q := r.URL.Query()
+		var minSev uint8
+		if rawSev := strings.TrimSpace(q.Get("min_sev")); rawSev != "" {
+			if n, err := strconv.Atoi(rawSev); err == nil && n > 0 && n <= 255 {
+				minSev = uint8(n)
+			}
+		}
+		filter := tail.Filter{
+			Service: q.Get("service"),
+			Kind:    q.Get("kind"),
+			MinSev:  minSev,
+			TraceID: q.Get("trace_id"),
+			Query:   q.Get("q"),
+		}
+
+		// Disable server write deadline so long-lived SSE streams stay open past WriteTimeout.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+
+		ch, cancel := cfg.tailHub.Subscribe(filter)
+		defer cancel()
+
+		_, _ = io.WriteString(w, ": connected\n\nevent: ready\ndata: {}\n\n")
+		flusher.Flush()
+
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+
+		ctx := r.Context()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, open := <-ch:
+				if !open {
+					return
+				}
+				payload, err := json.Marshal(ev)
+				if err != nil {
+					continue
+				}
+				_, _ = io.WriteString(w, "event: kiba\ndata: ")
+				_, _ = w.Write(payload)
+				_, _ = io.WriteString(w, "\n\n")
+				flusher.Flush()
+			case <-ticker.C:
+				_, _ = io.WriteString(w, ": keepalive\n\n")
+				flusher.Flush()
+			}
+		}
+	})
+
 	// Embedded Vite+ React observability workbench served at GET / (zero external runtime deps).
 	mux.Handle("GET /", ui.Handler())
 
@@ -599,12 +685,14 @@ func main() {
 	defer coord.Close()
 
 	reg := metrics.NewRegistry()
+	tailHub := tail.NewHub()
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: newHTTPHandlerWithConfig(coord, reg, gatewayConfig{
 			uiReadonly:         *uiReadonly,
 			adminToken:         *adminToken,
 			disablePublicAdmin: *adminAddr != "",
+			tailHub:            tailHub,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -676,6 +764,7 @@ func main() {
 				return err
 			}
 			reg.RecordIngest(protocol, res.TotalWritten, nil)
+			tailHub.Publish(events)
 			return nil
 		})
 	}
