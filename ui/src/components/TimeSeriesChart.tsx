@@ -15,12 +15,35 @@ export interface MultiSeriesData {
     series: { label: string; values: (number | null)[] }[];
 }
 
+interface TooltipItem {
+    label: string;
+    value: string;
+    color: string;
+}
+
+interface TooltipState {
+    x: number;
+    y: number;
+    flipLeft: boolean;
+    timeLabel: string;
+    items: TooltipItem[];
+}
+
 function readVar(name: string, fallback: string): string {
     const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     return val || fallback;
 }
 
-const DEFAULT_HOVER_TEXT = 'Drag to zoom @[start..end] · Hover for metrics';
+function formatBucketTime(tsSec: number): string {
+    return new Date(tsSec * 1000).toLocaleTimeString([], {
+        hour12: false,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+    });
+}
+
+const CHART_HINT = 'Drag to zoom @[start..end]';
 
 export function TimeSeriesChart({
     points,
@@ -41,7 +64,7 @@ export function TimeSeriesChart({
     const themeRef = useRef<string>(themeKey);
     const modeKeyRef = useRef<string>('');
     const onBrushRef = useRef<((startNs: number, endNs: number) => void) | undefined>(onBrushRange);
-    const [hoverText, setHoverText] = useState<string>(DEFAULT_HOVER_TEXT);
+    const [tooltip, setTooltip] = useState<TooltipState | null>(null);
 
     useEffect(() => {
         onBrushRef.current = onBrushRange;
@@ -55,7 +78,7 @@ export function TimeSeriesChart({
     useEffect(() => {
         pointsRef.current = points;
         multiRef.current = multiSeries;
-        setHoverText(DEFAULT_HOVER_TEXT);
+        setTooltip(null);
 
         const host = wrapRef.current;
         if (!host) return;
@@ -103,7 +126,21 @@ export function TimeSeriesChart({
         const muted = readVar('--kiba-ink-muted', '#94a3b8');
         const width = Math.max(320, host.clientWidth - 24);
 
+        const computeCoords = (u: uPlot): { x: number; y: number; flipLeft: boolean } | null => {
+            const left = u.cursor.left;
+            if (left === undefined || left < 0) return null;
+            const hostEl = wrapRef.current;
+            if (!hostEl) return null;
+            const overRect = u.over.getBoundingClientRect();
+            const hostRect = hostEl.getBoundingClientRect();
+            const x = overRect.left - hostRect.left + left;
+            const rawY = overRect.top - hostRect.top + (u.cursor.top ?? overRect.height / 2);
+            const y = Math.max(28, Math.min(hostRect.height - 28, rawY));
+            return { x, y, flipLeft: x > hostRect.width * 0.6 };
+        };
+
         const setSelectHook = (u: uPlot) => {
+            setTooltip(null);
             if (u.select.width < 4) return;
             const x0 = u.posToVal(u.select.left, 'x');
             const x1 = u.posToVal(u.select.left + u.select.width, 'x');
@@ -169,24 +206,34 @@ export function TimeSeriesChart({
                         (u) => {
                             const idx = u.cursor.idx;
                             const ms = multiRef.current;
-                            if (idx === null || idx === undefined || !ms || ms.xs[idx] === undefined) {
-                                setHoverText(DEFAULT_HOVER_TEXT);
+                            if (idx === null || idx === undefined || u.select.width > 0 || !ms) {
+                                setTooltip(null);
                                 return;
                             }
-                            const ts = new Date(ms.xs[idx]! * 1000).toLocaleTimeString([], {
-                                hour12: false,
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                second: '2-digit',
-                            });
-                            const parts = ms.series
-                                .slice(0, 4)
-                                .map((s) => {
-                                    const v = s.values[idx];
-                                    return v !== null && v !== undefined ? `${s.label}:${v.toFixed(1)}` : null;
+                            const tsSec = ms.xs[idx];
+                            const coords = computeCoords(u);
+                            if (tsSec === undefined || !coords) {
+                                setTooltip(null);
+                                return;
+                            }
+                            const items: TooltipItem[] = ms.series
+                                .map((s, origIdx) => {
+                                    const raw = s.values[idx];
+                                    return {
+                                        label: s.label,
+                                        numeric: raw !== null && raw !== undefined ? raw : -Infinity,
+                                        value: raw !== null && raw !== undefined ? raw.toFixed(1) : '—',
+                                        color: `var(--kiba-svc-${(origIdx % 8) + 1})`,
+                                    };
                                 })
-                                .filter((x): x is string => x !== null);
-                            setHoverText(parts.length > 0 ? `${ts} · ${parts.join(' · ')}` : ts);
+                                .sort((a, b) => b.numeric - a.numeric)
+                                .map(({ label, value, color }) => ({ label, value, color }));
+
+                            setTooltip({
+                                ...coords,
+                                timeLabel: formatBucketTime(tsSec),
+                                items,
+                            });
                         },
                     ],
                 },
@@ -270,20 +317,32 @@ export function TimeSeriesChart({
                         (u) => {
                             const idx = u.cursor.idx;
                             const pt = idx !== null && idx !== undefined ? pointsRef.current[idx] : undefined;
-                            if (!pt) {
-                                setHoverText(DEFAULT_HOVER_TEXT);
+                            if (!pt || u.select.width > 0) {
+                                setTooltip(null);
                                 return;
                             }
-                            const ts = new Date(pt.tsSec * 1000).toLocaleTimeString([], {
-                                hour12: false,
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                second: '2-digit',
+                            const coords = computeCoords(u);
+                            if (!coords) {
+                                setTooltip(null);
+                                return;
+                            }
+                            const errValue =
+                                pt.errors > 0 && pt.count > 0
+                                    ? `${pt.errors.toLocaleString()} (${((pt.errors / pt.count) * 100).toFixed(1)}%)`
+                                    : pt.errors.toLocaleString();
+                            setTooltip({
+                                ...coords,
+                                timeLabel: formatBucketTime(pt.tsSec),
+                                items: [
+                                    { label: 'Events', value: pt.count.toLocaleString(), color: 'var(--kiba-accent)' },
+                                    { label: 'Errors', value: errValue, color: 'var(--kiba-crimson)' },
+                                    {
+                                        label: 'P99',
+                                        value: pt.p99Ms !== null ? `${pt.p99Ms.toFixed(1)}ms` : '—',
+                                        color: 'var(--kiba-cyan)',
+                                    },
+                                ],
                             });
-                            const p99 = pt.p99Ms !== null ? `${pt.p99Ms.toFixed(1)}ms` : '—';
-                            setHoverText(
-                                `${ts} · ${pt.count.toLocaleString()} events · ${pt.errors} errors · p99 ${p99}`,
-                            );
                         },
                     ],
                 },
@@ -324,7 +383,7 @@ export function TimeSeriesChart({
                     {isMulti && multiSeries ? multiSeries.title : 'Time-Bucketed Volume & P99 Latency'}
                 </span>
                 <div data-slot="legend">
-                    <span data-slot="hover-readout">{hoverText}</span>
+                    <span data-slot="hover-readout">{CHART_HINT}</span>
                     {isMulti && multiSeries ? (
                         multiSeries.series.map((s, idx) => (
                             <span key={s.label} data-slot="legend-item">
@@ -353,10 +412,30 @@ export function TimeSeriesChart({
                     )}
                 </div>
             </div>
-            <div data-slot="canvas-wrap" ref={wrapRef}>
+            <div data-slot="canvas-wrap" ref={wrapRef} onMouseLeave={() => setTooltip(null)}>
                 {!hasAny && (
                     <div data-slot="empty">
                         No time-bucketed points in this window — widen @window or ingest telemetry.
+                    </div>
+                )}
+                {tooltip && (
+                    <div
+                        data-slot="chart-tooltip"
+                        data-flip={tooltip.flipLeft || undefined}
+                        style={{ left: `${tooltip.x}px`, top: `${tooltip.y}px` }}
+                    >
+                        <div data-slot="tooltip-time">{tooltip.timeLabel}</div>
+                        <div data-slot="tooltip-rows">
+                            {tooltip.items.map((item) => (
+                                <div key={item.label} data-slot="tooltip-row">
+                                    <span data-slot="tooltip-key">
+                                        <span data-slot="tooltip-dot" style={{ backgroundColor: item.color }} />
+                                        <span>{item.label}</span>
+                                    </span>
+                                    <span data-slot="tooltip-val">{item.value}</span>
+                                </div>
+                            ))}
+                        </div>
                     </div>
                 )}
             </div>
